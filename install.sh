@@ -300,6 +300,23 @@ node_version_ok() {
   [ "$major" -ge "$NODE_MIN" ]
 }
 
+# Vite 7 (the admin console build) supports Node.js ^20.19 or >=22.12.
+# Older 20.x / 22.x releases usually still build, so this only warns.
+node_version_preferred() {
+  local version major minor
+  version="$(node --version 2>/dev/null)" || return 1
+  version="${version#v}"
+  major="${version%%.*}"
+  minor="${version#*.}"
+  minor="${minor%%.*}"
+  case "$major$minor" in
+    '' | *[!0-9]*) return 1 ;;
+  esac
+  if [ "$major" -eq 20 ]; then [ "$minor" -ge 19 ]; return; fi
+  if [ "$major" -eq 22 ]; then [ "$minor" -ge 12 ]; return; fi
+  [ "$major" -gt 22 ]
+}
+
 if ! node_version_ok; then
   cat >&2 <<EOF
 install.sh: Node.js $NODE_MIN or newer is required (found: $(node --version 2>/dev/null || echo none)).
@@ -310,6 +327,8 @@ On macOS: brew install node@22 (or use nvm as above). Then re-run install.sh.
 EOF
   exit 1
 fi
+node_version_preferred \
+  || warn "Node.js $(node --version) is older than Vite 7 supports (^20.19 or >=22.12); if the admin console build fails, upgrade Node.js (nvm install 22)."
 command -v npm >/dev/null 2>&1 || die "npm is required (it ships with Node.js)"
 command -v aws >/dev/null 2>&1 || die "the AWS CLI v2 is required: https://aws.amazon.com/cli/"
 PY="$(find_python)" || {

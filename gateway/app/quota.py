@@ -62,8 +62,9 @@ from bedrock_spend_controls.quota_periods import (
     limits_from_item as _layer_limits_from_item,
     merge_evaluations,
     model_budget_attributes as _layer_model_budget_attributes,
-    model_budgets_from_item as _layer_model_budgets_from_item,
+    model_budget_ledger_subjects,
     model_ledger_subject,
+    model_budgets_from_item as _layer_model_budgets_from_item,
     period_for_start,
     quota_reason,
     rate_limits_enabled,
@@ -1936,8 +1937,16 @@ class QuotaStore:
     def get_model_usage(
         self, user_id: str, model_id: str, now: datetime | None = None
     ) -> dict[str, dict[str, object]]:
-        """Current calendar totals for one subject × model ledger."""
-        return self.get_current_usage(model_ledger_subject(user_id, model_id), now)
+        """Current calendar totals a model budget keyed ``model_id`` is
+        measured on: every inference-profile variant of the model (the usage
+        processor keys the per-model ledger on the base model ID)."""
+        windows = calendar_windows(now)
+        start = min(window.start for window in windows.values()).date().isoformat()
+        end = windows["daily"].start.date().isoformat()
+        rows: list[dict] = []
+        for subject in model_budget_ledger_subjects(user_id, model_id):
+            rows.extend(self._daily_usage_rows(subject, start, end))
+        return aggregate_daily_rows(rows, now)
 
     def list_reconciliation_runs(self, limit: int = 14) -> list[dict]:
         """Stored daily reconciliation results, newest first.

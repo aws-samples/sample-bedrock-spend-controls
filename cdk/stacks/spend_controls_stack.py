@@ -414,6 +414,7 @@ class SpendControlsStack(Stack):
         # ------------------------------------------------------------------
         user_pool = None
         user_pool_client = None
+        console_client = None
         ui_bucket = None
         ui_distribution = None
         ui_callback_url = None
@@ -565,16 +566,35 @@ class SpendControlsStack(Stack):
                     f"{domain_suffix}"
                 )
 
-            # One public client: CLI clients, the broker JWT audience, the
-            # Identity Pool, and the browser all authenticate through it.
+            # Data-plane client: CLI and application clients obtain end-user
+            # JWTs through it, and its id is the broker's data-plane
+            # audience. It has no OAuth flows; the console has its own client
+            # below so that a console login cannot vend credentials and an
+            # end-user token cannot reach the admin API (auth.py scopes the
+            # two audiences apart).
             user_pool_client = user_pool.add_client(
                 "DemoAppClient",
                 auth_flows=cognito.AuthFlow(user_password=True, user_srp=True),
                 generate_secret=False,
                 id_token_validity=Duration.hours(12),
-                disable_o_auth=not config.admin_ui,
-                o_auth=(
-                    cognito.OAuthSettings(
+                disable_o_auth=True,
+            )
+            console_client = None
+            if config.admin_ui:
+                # Console client: managed login (authorization code + PKCE)
+                # only, no password flow, and short-lived tokens. The SPA
+                # refreshes silently while the tab is in use; the refresh
+                # token caps an unattended session at 12 hours.
+                console_client = user_pool.add_client(
+                    "DemoConsoleClient",
+                    auth_flows=cognito.AuthFlow(user_srp=True),
+                    generate_secret=False,
+                    id_token_validity=Duration.hours(1),
+                    access_token_validity=Duration.hours(1),
+                    refresh_token_validity=Duration.hours(12),
+                    enable_token_revocation=True,
+                    prevent_user_existence_errors=True,
+                    o_auth=cognito.OAuthSettings(
                         flows=cognito.OAuthFlows(
                             authorization_code_grant=True,
                             implicit_code_grant=False,
@@ -587,11 +607,8 @@ class SpendControlsStack(Stack):
                         callback_urls=[ui_callback_url],
                         default_redirect_uri=ui_callback_url,
                         logout_urls=[ui_logout_url],
-                    )
-                    if config.admin_ui
-                    else None
-                ),
-            )
+                    ),
+                )
             if config.admin_ui:
                 login_domain = user_pool.add_domain(
                     "AdminManagedLoginDomain",
@@ -606,7 +623,7 @@ class SpendControlsStack(Stack):
                     self,
                     "AdminManagedLoginBranding",
                     user_pool_id=user_pool.user_pool_id,
-                    client_id=user_pool_client.user_pool_client_id,
+                    client_id=console_client.user_pool_client_id,
                     use_cognito_provided_values=True,
                 )
                 domain_resource = login_domain.node.default_child
@@ -622,7 +639,8 @@ class SpendControlsStack(Stack):
             )
             # ID tokens carry the app client id as `aud`.
             jwt_audience = user_pool_client.user_pool_client_id
-            ui_client_id = user_pool_client.user_pool_client_id
+            if console_client is not None:
+                ui_client_id = console_client.user_pool_client_id
             if config.admin_jwt_claim == "cognito:groups":
                 group_parameters = {
                     "GroupName": config.admin_jwt_value,
@@ -766,12 +784,14 @@ class SpendControlsStack(Stack):
             # data-plane audience (validated non-empty in configuration).
             ui_client_id = config.admin_ui_client_id or jwt_audience
 
-        # The broker accepts the data-plane audience and, with a BYO issuer,
-        # the admin UI's public client id (comma-separated: any match).
+        # The broker accepts the data-plane audience on /v1/credentials and
+        # the admin UI's public client id (the demo console client, or the
+        # BYO issuer's SPA client) on /admin/* only. With a BYO issuer whose
+        # SPA shares the data-plane client the two scopes cannot be told
+        # apart, so both audiences are one entry.
         broker_jwt_audiences = [jwt_audience] if jwt_audience else []
         if (
             config.admin_ui
-            and user_pool is None
             and ui_client_id
             and ui_client_id != jwt_audience
         ):
@@ -1013,7 +1033,9 @@ class SpendControlsStack(Stack):
         # Guardrails that hold even when allowed_model_arns is "*": vended
         # sessions must never reach a workload's application inference
         # profile (spend would be charged to the workload's budget), a
-        # provisioned-throughput model (not priced per token), or the two
+        # provisioned-throughput model or a Custom Model Import model (both
+        # billed by capacity time, not per token, so the ledger cannot price
+        # them), or the two
         # invoke paths that model-invocation logging does not meter. These
         # Deny statements sit in both the role policy and the permissions
         # boundary, so neither the revocation worker nor a future allowlist
@@ -1029,6 +1051,7 @@ class SpendControlsStack(Stack):
                         f"arn:{self.partition}:bedrock:*:*:"
                         "application-inference-profile/*",
                         f"arn:{self.partition}:bedrock:*:*:provisioned-model/*",
+                        f"arn:{self.partition}:bedrock:*:*:imported-model/*",
                     ],
                 ),
                 iam.PolicyStatement(
@@ -1370,12 +1393,12 @@ class SpendControlsStack(Stack):
                     idpool.IdentityPoolAuthenticationProviders(
                         user_pools=[idpool.UserPoolAuthenticationProvider(
                             user_pool=user_pool,
-                            user_pool_client=user_pool_client,
+                            user_pool_client=console_client,
                         )],
                     )
                 )
                 admin_mapping_provider = idpool.IdentityPoolProviderUrl.user_pool(
-                    user_pool, user_pool_client
+                    user_pool, console_client
                 )
                 admin_mapping_key = "cognito-user-pool"
             else:
@@ -2888,6 +2911,15 @@ class SpendControlsStack(Stack):
             cdk.CfnOutput(self, "DemoUserPoolClientId",
                           value=user_pool_client.user_pool_client_id,
                           description="Secretless app client that programmatic clients use to obtain JWTs")
+            if console_client is not None:
+                cdk.CfnOutput(
+                    self, "DemoConsoleClientId",
+                    value=console_client.user_pool_client_id,
+                    description=(
+                        "Admin console's managed-login client; its tokens are "
+                        "accepted on /admin/* only and cannot vend credentials"
+                    ),
+                )
 
     def _function_log_group(self, function_id: str) -> logs.LogGroup:
         """Explicit log group with the configured retention.

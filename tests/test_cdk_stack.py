@@ -1229,7 +1229,24 @@ def test_period_helper_layer_and_usage_transaction_permission_are_wired():
     assert "UsersTable" in rendered
 
 
-def test_admin_managed_login_reuses_demo_client_with_oauth():
+def _demo_console_client(template: Template) -> tuple[str, dict]:
+    (logical_id,) = [
+        logical_id
+        for logical_id in template.find_resources(
+            "AWS::Cognito::UserPoolClient"
+        )
+        if logical_id.startswith("DemoUserPoolDemoConsoleClient")
+    ]
+    return (
+        logical_id,
+        template.to_json()["Resources"][logical_id]["Properties"],
+    )
+
+
+def test_admin_managed_login_uses_a_separate_console_client():
+    """The console signs in through its own client, so the broker can tell
+    the two audiences apart: a console login cannot vend, and an end-user
+    token (held by application backends) cannot reach /admin/*."""
     template = _template(
         {
             "manage_invocation_logging": True,
@@ -1239,17 +1256,28 @@ def test_admin_managed_login_reuses_demo_client_with_oauth():
         }
     )
     resources = template.to_json()["Resources"]
+    template.resource_count_is("AWS::Cognito::UserPoolClient", 2)
 
-    # The client must stay scoped under the User Pool: its ID is the broker's
-    # JWT_AUDIENCE, so moving it would replace the client and invalidate every
-    # token issued for the old one.
+    # The data-plane client must stay scoped under the User Pool: its ID is
+    # the broker's JWT_AUDIENCE, so moving it would replace the client and
+    # invalidate every token issued for the old one. It has no OAuth flows.
     assert "DemoUserPool1AB98549" in resources
     assert "DemoUserPoolDemoAppClientB5870BCA" in resources
     assert "AdminUiDistribution580370A5" in resources
-    client = resources["DemoUserPoolDemoAppClientB5870BCA"]["Properties"]
-    assert client["GenerateSecret"] is False
-    assert set(client["ExplicitAuthFlows"]) == {
+    app_client = resources["DemoUserPoolDemoAppClientB5870BCA"]["Properties"]
+    assert app_client["GenerateSecret"] is False
+    assert set(app_client["ExplicitAuthFlows"]) == {
         "ALLOW_USER_PASSWORD_AUTH",
+        "ALLOW_USER_SRP_AUTH",
+        "ALLOW_REFRESH_TOKEN_AUTH",
+    }
+    assert "AllowedOAuthFlows" not in app_client
+    assert "CallbackURLs" not in app_client
+
+    console_id, client = _demo_console_client(template)
+    assert client["GenerateSecret"] is False
+    # Managed login only: no password flow on the console client.
+    assert set(client["ExplicitAuthFlows"]) == {
         "ALLOW_USER_SRP_AUTH",
         "ALLOW_REFRESH_TOKEN_AUTH",
     }
@@ -1260,6 +1288,11 @@ def test_admin_managed_login_reuses_demo_client_with_oauth():
     assert "/auth/callback" in json.dumps(client["CallbackURLs"])
     assert '"/"' in json.dumps(client["LogoutURLs"])
     assert "AdminUiDistribution580370A5" in json.dumps(client["CallbackURLs"])
+    # Short-lived console sessions.
+    assert client["IdTokenValidity"] == 60
+    assert client["RefreshTokenValidity"] == 720
+    assert client["TokenValidityUnits"]["IdToken"] == "minutes"
+    assert client["TokenValidityUnits"]["RefreshToken"] == "minutes"
 
     template.has_resource_properties(
         "AWS::Cognito::UserPoolDomain",
@@ -1271,24 +1304,31 @@ def test_admin_managed_login_reuses_demo_client_with_oauth():
     template.has_resource_properties(
         "AWS::Cognito::ManagedLoginBranding",
         {
-            "ClientId": {"Ref": "DemoUserPoolDemoAppClientB5870BCA"},
+            "ClientId": {"Ref": console_id},
             "UserPoolId": {"Ref": "DemoUserPool1AB98549"},
             "UseCognitoProvidedValues": True,
         },
     )
 
+    # Data-plane audience first; the console client is honoured on /admin/*
+    # only (gateway/app/auth.py).
     broker_env = _environment_with(template, "JWT_AUDIENCE")
     assert broker_env["JWT_AUDIENCE"] == {
-        "Ref": "DemoUserPoolDemoAppClientB5870BCA"
+        "Fn::Join": [
+            "",
+            [
+                {"Ref": "DemoUserPoolDemoAppClientB5870BCA"},
+                ",",
+                {"Ref": console_id},
+            ],
+        ]
     }
     identity_pool = next(
         iter(template.find_resources("AWS::Cognito::IdentityPool").values())
     )
     providers = identity_pool["Properties"]["CognitoIdentityProviders"]
     assert len(providers) == 1
-    assert providers[0]["ClientId"] == {
-        "Ref": "DemoUserPoolDemoAppClientB5870BCA"
-    }
+    assert providers[0]["ClientId"] == {"Ref": console_id}
     assert providers[0]["ServerSideTokenCheck"] is True
     assert "DemoUserPool1AB98549" in json.dumps(providers[0]["ProviderName"])
 
@@ -1325,7 +1365,7 @@ def test_identity_pool_grants_credentials_only_to_the_admin_group():
     # Keyed by the user pool provider name and the console client id.
     provider = json.dumps(mapping["IdentityProvider"])
     assert "DemoUserPool1AB98549" in provider
-    assert "DemoUserPoolDemoAppClientB5870BCA" in provider
+    assert _demo_console_client(template)[0] in provider
     rules = mapping["RulesConfiguration"]["Rules"]
     assert len(rules) == 1
     (rule,) = rules
@@ -2631,6 +2671,8 @@ def test_vended_sessions_are_denied_workload_profiles_and_unmetered_paths():
         ":bedrock:*:*:application-inference-profile/*"
     ) == 1
     assert ":bedrock:*:*:provisioned-model/*" in json.dumps(profile_deny["Resource"])
+    # Custom Model Import bills by Custom Model Unit time, not per token.
+    assert ":bedrock:*:*:imported-model/*" in json.dumps(profile_deny["Resource"])
     unmetered = denies["DenyUnmeteredInvokePaths"]
     assert unmetered["Action"] == [
         "bedrock:StartAsyncInvoke",

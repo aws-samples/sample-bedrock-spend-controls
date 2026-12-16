@@ -26,8 +26,8 @@ install.sh [--profile P] [--region R] [--config demo|path.json]
 The script sequences the documented commands and reports; every decision
 lives in Python (`tools/preflight`, `cdk/stacks/configuration.py`,
 `tools/smoke_test.py`). It runs on Amazon Linux 2023 (CloudShell) and on
-macOS with the stock bash 3.2. It installs nothing on the host: Node.js 20
-or later with npm, Python 3.12 or later, the AWS CLI, and `git` (only to
+macOS with the stock bash 3.2. It installs nothing on the host: Node.js
+20.19 or later with npm, Python 3.12 or later, the AWS CLI, and `git` (only to
 clone) must already be present, and the script stops with installation
 hints when they are not (see [Troubleshooting](#troubleshooting)). Exit
 status is 0 when every phase succeeded or was skipped, 1 otherwise; the
@@ -291,17 +291,22 @@ the end of the log.
 ### IAM footprint
 
 `BuildRole` is broad by nature, because the build may run `cdk bootstrap`
-and must assume the CDK bootstrap roles that `cdk deploy` uses. Its
+and must assume the CDK bootstrap roles that `cdk deploy` uses; together
+that is administrator access. Those grants are therefore time-boxed: they
+sit in `BuildRoleInstallWindowPolicy` behind a `DateLessThan
+aws:CurrentTime` condition on a deadline that the `InstallerWindow` custom
+resource sets to three hours after each build start, so a finished install
+leaves a role that can only write its log and read stack state. Its
 statements are scoped where AWS allows it: `sts:AssumeRole` on
 `role/cdk-hnb659fds-*`; `cloudformation:*` on the `CDKToolkit` stack,
 `iam:*`, `s3:*`, `ecr:*`, and the SSM parameter actions on the
 `cdk-hnb659fds-*` bootstrap names; read-only stack and preflight actions;
 and, for the smoke test, `secretsmanager:GetSecretValue` on
-`BedrockSpendControls*` secrets, the three Cognito admin-user actions on the
+`AdminApiKey*` secrets, the three Cognito admin-user actions on the
 account's user pools, and `lambda:InvokeFunctionUrl` on
 `BedrockSpendControls-*` functions. The CloudFormation execution role from
 the bootstrap does the actual deploy. The role trusts
-`codebuild.amazonaws.com` only for projects in this account. The statement
+`codebuild.amazonaws.com` only for this stack's project. The statement
 list is in [deploy/README.md](../deploy/README.md#resources-and-iam-footprint);
 the threat model records the role as an accepted, single-use risk
 ([threat-model.md](threat-model.md), T-32).
@@ -318,8 +323,10 @@ A stack update that changes `GitRef`, `AlertEmail`, `AdminEmail`, or
 `RerunToken` starts a new build; `install.sh` then shows `cdk diff` and
 deploys the change. The project allows one build at a time, so an update
 while a build is still running fails with a clear error instead of running
-two installs at once. Once the build has succeeded, delete the installer
-stack:
+two installs at once. Each such update opens a new three-hour install
+window first; *Retry build* in the CodeBuild console after the window has
+closed fails with `AccessDenied`, so re-run through `RerunToken` instead.
+Once the build has succeeded, delete the installer stack:
 
 ```bash
 aws cloudformation delete-stack --region <region> --stack-name bedrock-spend-controls-installer

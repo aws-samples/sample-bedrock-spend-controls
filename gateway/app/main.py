@@ -486,8 +486,9 @@ def _jwt_admin_principal(token: str) -> AdminPrincipal | None:
     if not claim:
         return None
     try:
-        # Admin scope: the console's client id (second JWT_AUDIENCE entry)
-        # is honoured here and nowhere else.
+        # Admin scope: only the console's client id (later JWT_AUDIENCE
+        # entries) is honoured here, and nowhere else; the data-plane
+        # audience is refused unless it is the only one configured.
         identity = verifier().verify(token, scope="admin")
     except JwtError:
         return None

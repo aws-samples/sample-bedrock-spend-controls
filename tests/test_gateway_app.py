@@ -1454,6 +1454,32 @@ def test_admin_jwt_group_is_supported(client, monkeypatch):
     ).status_code == 403
 
 
+def test_admin_routes_refuse_an_end_user_token_of_an_admin(client, monkeypatch):
+    """With a separate console audience configured, an admin's end-user
+    (data-plane) token is refused on /admin/*: application backends receive
+    end-user tokens as a matter of course and must not be able to replay an
+    administrator's against the admin API."""
+    import app.auth as auth_module
+    from app.config import Settings
+
+    api, _, _ = client
+    monkeypatch.setenv("JWT_AUDIENCE", "data-plane-client,console-client")
+    monkeypatch.setenv("ADMIN_JWT_CLAIM", "groups")
+    monkeypatch.setenv("ADMIN_JWT_VALUE", "quota-admins")
+    fresh = Settings()
+    monkeypatch.setattr(gateway, "settings", fresh)
+    monkeypatch.setattr(auth_module, "settings", fresh)
+
+    console = make_jwt("admin", groups=["quota-admins"], aud="console-client")
+    data_plane = make_jwt("admin", groups=["quota-admins"], aud="data-plane-client")
+    assert api.get(
+        "/admin/summary", headers={"Authorization": f"Bearer {console}"}
+    ).status_code == 200
+    assert api.get(
+        "/admin/summary", headers={"Authorization": f"Bearer {data_plane}"}
+    ).status_code == 403
+
+
 def test_duplicate_admin_create_preserves_existing_user(client):
     api, store, _ = client
     _seed_user(store, "alice", "Original", 7, 700, 70)

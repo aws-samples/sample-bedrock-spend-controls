@@ -933,6 +933,26 @@ def test_model_scoped_weekly_and_monthly_derive_from_model_daily_rows(
     )
 
 
+def test_model_usage_covers_every_inference_profile_variant(fake_dynamodb):
+    """The broker's vend-time model check reads what the usage processor
+    writes: the base-model ledger row (every profile variant lands there),
+    plus a profile-keyed budget's own pre-upgrade row."""
+    store = QuotaStore(dynamodb=fake_dynamodb)
+    now = datetime(2026, 9, 9, 12, tzinfo=timezone.utc)
+    for subject, cost in (
+        ("alice#model#anthropic.opus", 30),
+        ("alice#model#us.anthropic.opus", 5),
+        ("alice#model#eu.anthropic.opus", 1000),  # unrelated legacy variant
+    ):
+        store._usage.put_item(  # noqa: SLF001
+            Item={"user_id": subject, "window": "2026-09-09", "cost_micro": cost}
+        )
+
+    assert store.get_model_usage("alice", "us.anthropic.opus", now)["daily"]["cost_micro"] == 35
+    assert store.get_model_usage("alice", "global.anthropic.opus", now)["daily"]["cost_micro"] == 30
+    assert store.get_model_usage("alice", "anthropic.opus", now)["daily"]["cost_micro"] == 30
+
+
 def test_model_budget_round_trips_through_snapshot(fake_dynamodb):
     store = QuotaStore(dynamodb=fake_dynamodb)
     store.put_user("alice", "Alice", limits=_daily(1, 100, 50))

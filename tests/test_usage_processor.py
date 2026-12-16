@@ -1991,6 +1991,48 @@ def test_one_request_crossing_two_levels_sends_both_once(
     assert len(fake_sns.published) == 2
 
 
+def test_failed_warning_publish_does_not_stop_metering_the_batch(
+    fake_dynamodb, monkeypatch
+):
+    """One subject's failed warning publish used to abort the whole Logs
+    batch on every retry, so later records (other subjects) were never
+    charged and could overspend. Every record is metered and enforced
+    first; only then does the invocation fail so the warning is retried."""
+    monkeypatch.setenv("BEDROCK_USER_ROLE_NAME", ROLE_NAME)
+    monkeypatch.setenv("SNS_TOPIC_ARN", "arn:aws:sns:us-east-1:1:alerts")
+    monkeypatch.setenv("WARN_THRESHOLD", "0.8")
+    _seed_user(fake_dynamodb, "alice", in_limit=100, out_limit=1000)
+    _seed_session(fake_dynamodb, "alice-session", "alice")
+    _seed_user(fake_dynamodb, "bob", in_limit=10, out_limit=1000)
+    _seed_session(fake_dynamodb, "bob-session", "bob")
+    users = fake_dynamodb.Table(os.environ["USERS_TABLE"])
+    sns = FailingSNS(failures=10)
+    event = _subscription([
+        _record(request_id="a", input_tokens=80, output_tokens=0),
+        _record(request_id="b", session="bob-session", input_tokens=50, output_tokens=0),
+    ])
+
+    with pytest.raises(processor.NotificationDeliveryError):
+        _run(event, fake_dynamodb, sns)
+
+    # bob's record after alice's failed warning was still charged, and his
+    # breach still blocked him (the BLOCKED publish is best-effort).
+    bob = users.get_item(Key={"user_id": "bob"})["Item"]
+    assert bob["status"] == "blocked"
+    usage = fake_dynamodb.Table(os.environ["USAGE_TABLE"])
+    assert usage.get_item(Key={"user_id": "bob", "window": _today()})["Item"][
+        "input_tokens"
+    ] == 50
+
+    # The retry re-sends alice's warning once SNS recovers.
+    sns.failures = 0
+    result = _run(event, fake_dynamodb, sns)
+    assert result["duplicates"] == 2
+    assert "[bedrock-spend-controls] WARNING alice daily 80%" in [
+        m["Subject"] for m in sns.published
+    ]
+
+
 def test_warning_marker_is_released_when_publish_fails(
     fake_dynamodb, monkeypatch
 ):
@@ -2006,8 +2048,9 @@ def test_warning_marker_is_released_when_publish_fails(
     sns = FailingSNS(failures=1)
     event = _subscription([_record(request_id="a", input_tokens=80, output_tokens=0)])
 
-    with pytest.raises(RuntimeError, match="sns down"):
+    with pytest.raises(processor.NotificationDeliveryError) as raised:
         _run(event, fake_dynamodb, sns)
+    assert "sns down" in str(raised.value.__cause__.__cause__)
 
     assert sns.published == []
     assert "warning_sent_daily_8000_window" not in users.get_item(
@@ -2519,6 +2562,58 @@ def test_model_budget_blocks_subject_while_total_budget_has_headroom(
     assert payload["breaches"][0]["model_id"] == "opus"
     assert payload["breaches"][0]["usage"] == 2_000_000
     assert "Item" in users.get_item(Key={"user_id": "REVOCATION#alice"})
+
+
+def test_model_budget_covers_every_inference_profile_variant(
+    fake_dynamodb, fake_sns, monkeypatch
+):
+    """A budget on ``us.<model>`` used to see nothing of ``global.<model>``
+    or the base ID: the per-model ledger was keyed on the ID as invoked. It
+    is keyed on the base model now, so switching profile IDs cannot dodge a
+    model budget; a pre-upgrade row under the budget's literal key still
+    counts."""
+    monkeypatch.setenv("BEDROCK_USER_ROLE_NAME", ROLE_NAME)
+    monkeypatch.setenv(
+        "MODEL_PRICES_JSON",
+        json.dumps({"anthropic.opus": {"input_per_mtok": 10.0, "output_per_mtok": 10.0}}),
+    )
+    _seed_user(
+        fake_dynamodb, "alice", usd=100, in_limit=0, out_limit=0,
+        model_budgets={"us.anthropic.opus": _model_budget(2.0)},
+    )
+    _seed_session(fake_dynamodb, "alice-session", "alice")
+    users = fake_dynamodb.Table(os.environ["USERS_TABLE"])
+    usage_table = fake_dynamodb.Table(os.environ["USAGE_TABLE"])
+    # $0.50 metered before the upgrade under the literal profile key.
+    usage_table.put_item(Item={
+        "user_id": "alice#model#us.anthropic.opus", "window": _today(),
+        "cost_micro": 500_000, "requests": 1, "input_tokens": 50_000,
+        "output_tokens": 0,
+    })
+
+    # $1.00 through the global profile and $0.50 through the base ID.
+    _run(_subscription([
+        _record(request_id="a", model="global.anthropic.opus",
+                input_tokens=100_000, output_tokens=0),
+    ]), fake_dynamodb, fake_sns)
+    assert users.get_item(Key={"user_id": "alice"})["Item"]["status"] == "active"
+    _run(_subscription([
+        _record(request_id="b", model="anthropic.opus",
+                input_tokens=50_000, output_tokens=0),
+    ]), fake_dynamodb, fake_sns)
+
+    canonical = usage_table.get_item(
+        Key={"user_id": "alice#model#anthropic.opus", "window": _today()}
+    )["Item"]
+    assert canonical["requests"] == 2
+    assert "Item" not in usage_table.get_item(
+        Key={"user_id": "alice#model#global.anthropic.opus", "window": _today()}
+    )
+    user = users.get_item(Key={"user_id": "alice"})["Item"]
+    assert user["status"] == "blocked"
+    assert user["status_reason"] == (
+        f"auto: daily USD quota exhausted for model us.anthropic.opus in {_today()}"
+    )
 
 
 def test_model_budget_breach_blocks_other_models_too_documented_limitation(

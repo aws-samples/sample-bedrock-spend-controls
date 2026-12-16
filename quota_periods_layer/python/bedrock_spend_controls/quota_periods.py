@@ -623,6 +623,37 @@ MODEL_LEDGER_SEPARATOR = "#model#"
 MODEL_ID_MAX_LENGTH = 200
 
 
+# Cross-Region and global inference profiles prefix the base model ID
+# ("us.anthropic....", "global.anthropic...."). One model is reachable under
+# all of them, so model budgets and the per-model ledger key on the base ID:
+# a budget on one variant cannot be sidestepped by calling another.
+INFERENCE_PROFILE_PREFIXES = frozenset(
+    {"us", "eu", "apac", "jp", "au", "ca", "sa", "us-gov", "global"}
+)
+
+
+def canonical_model_id(model_id: str) -> str:
+    """The base model ID behind an inference-profile ID (identity otherwise)."""
+    prefix, separator, base = model_id.partition(".")
+    if separator and base and prefix in INFERENCE_PROFILE_PREFIXES:
+        return base
+    return model_id
+
+
+def model_budget_ledger_subjects(user_id: str, model_id: str) -> list[str]:
+    """Ledger partitions a model budget keyed ``model_id`` is measured on.
+
+    The usage processor writes every invocation of any variant of a model to
+    the canonical partition (``canonical_model_id``). A budget whose key is
+    itself a profile ID also reads that literal partition, which holds what
+    was metered before the ledger was keyed canonically; nothing is written
+    there any more, so nothing is counted twice.
+    """
+    canonical = model_ledger_subject(user_id, canonical_model_id(model_id))
+    literal = model_ledger_subject(user_id, model_id)
+    return [canonical] if literal == canonical else [canonical, literal]
+
+
 def model_ledger_subject(user_id: str, model_id: str) -> str:
     """Usage-table partition key of the per-model daily ledger for a subject.
 

@@ -9,13 +9,15 @@ Two verification modes:
 
 - **JWKS (production)** — RS256/ES256 signatures verified against the
   issuer's published JWKS (``JWT_JWKS_URL``, discovered from ``JWT_ISSUER`` if
-  not set). Keys are fetched once and cached by PyJWKClient.
+  not set). PyJWKClient caches the key set for five minutes, so a key the
+  issuer rotates out stops verifying within that window.
 - **Shared secret (dev/test)** — set ``JWT_SHARED_SECRET`` to verify HS256
   tokens without an IdP. Never use in production.
 
 ``iss`` and ``aud`` are enforced when configured; ``exp`` always is. The
-first configured audience is the data plane's; any further entries are
-honoured only when verifying for the admin routes (see ``AudienceScope``).
+first configured audience is the data plane's; any further entries are the
+admin console's and are the only ones honoured on the admin routes (see
+``AudienceScope``).
 """
 
 import json
@@ -34,8 +36,10 @@ USER_TOKEN_HEADER = "x-quota-user-token"  # nosec B105  # header name, not a cre
 # Which route family a token is being verified for. ``JWT_AUDIENCE`` is a
 # comma-separated list whose FIRST entry is the data-plane audience; any
 # further entries (the admin console's public client id, appended by the
-# stack) are accepted only on ``/admin/*``. A console login must never be
-# enough to vend credentials on ``/v1/credentials``.
+# stack) are accepted only on ``/admin/*``, and are then the only ones
+# accepted there. A console login must never be enough to vend credentials
+# on ``/v1/credentials``, and an end-user token (which application backends
+# hold) must never be enough to administer.
 AudienceScope = Literal["data-plane", "admin"]
 
 # Signature algorithms accepted per JWK key type when the JWKS entry does
@@ -141,7 +145,14 @@ class JwtVerifier:
                     "gateway is not configured with a JWT issuer/JWKS URL or shared secret"
                 )
             _require_https(jwks_url, "JWT JWKS URL")
-            self._jwks_client = pyjwt.PyJWKClient(jwks_url, cache_keys=True)
+            # cache_keys=True would memoise each key per kid for the life of
+            # the process, bypassing the JWK-set lifespan: a key the issuer
+            # rotated out (e.g. after a compromise) would keep verifying until
+            # the Lambda environment recycles. The JWK set itself is still
+            # cached for `lifespan` seconds, and unknown kids refetch.
+            self._jwks_client = pyjwt.PyJWKClient(
+                jwks_url, cache_keys=False, lifespan=300, timeout=5
+            )
         try:
             return self._jwks_client.get_signing_key_from_jwt(token)
         except pyjwt.PyJWTError as exc:
@@ -180,17 +191,22 @@ class JwtVerifier:
         ``JWT_AUDIENCE`` is comma-separated: the first entry is the
         data-plane audience and the only one honoured on
         ``/v1/credentials``; the remaining entries (the admin console's
-        public client id, when deployed) are additionally accepted on
-        ``/admin/*``. With a single configured audience both scopes are
-        identical. Empty = ``aud`` not enforced.
+        public client id, when deployed) are the only ones honoured on
+        ``/admin/*``. The split runs both ways: a console login cannot vend,
+        and an end-user token that application backends see as a matter of
+        course cannot be replayed against the admin API, even when its
+        holder belongs to the admin group. With a single configured audience
+        both scopes are identical. Empty = ``aud`` not enforced.
         """
         audiences = [
             audience.strip()
             for audience in settings.jwt_audience.split(",")
             if audience.strip()
         ]
-        if scope == "admin" or not audiences:
+        if len(audiences) <= 1:
             return audiences
+        if scope == "admin":
+            return audiences[1:]
         return audiences[:1]
 
     def verify(self, token: str, scope: AudienceScope = "data-plane") -> Identity:
