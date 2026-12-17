@@ -261,7 +261,7 @@ def test_toolchain_fails_on_old_node_and_missing_aws_cli(monkeypatch):
     assert result.status == "fail"
     assert "Node.js v18.19.0 is older than the required 20" in result.detail
     assert "AWS CLI not found on PATH" in result.detail
-    assert "nvm install 20" in result.fix and "AWS CLI v2" in result.fix
+    assert "nvm install 22" in result.fix and "AWS CLI v2" in result.fix
 
 
 def test_toolchain_fails_on_old_python(monkeypatch):

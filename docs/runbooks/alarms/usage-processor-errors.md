@@ -1,6 +1,6 @@
 # UsageProcessorErrorsAlarm
 
-**Operations key:** `usage_processor_errors` · **Alarm name:** `<stack>-usage-processor-errors` · **Metric:** Lambda `Errors` on `UsageProcessorFn` (Sum ≥ 1 over 5 min, 1 period; missing data = not breaching) · **Source:** the function's own error count; `usage_processor/handler.py` re-raises after the ledger transaction has exhausted its three in-function retries, after an SNS publish fails (the warning marker is released first), or on any other unhandled exception.
+**Operations key:** `usage_processor_errors` · **Alarm name:** `<stack>-usage-processor-errors` · **Metric:** Lambda `Errors` on `UsageProcessorFn` (Sum ≥ 1 over 5 min, 1 period; missing data = not breaching) · **Source:** the function's own error count; `usage_processor/handler.py` re-raises after the ledger transaction has exhausted its three in-function retries, after a threshold-warning SNS publish fails (the warning marker is released first, and the rest of the batch is metered before the invocation fails), or on any other unhandled exception.
 
 ## What it means
 
@@ -31,9 +31,14 @@ spend is unaffected.
    transaction is retried three times in-function (0.05, 0.2, 0.5 s) on
    `TransactionCanceledException`, so what reaches the alarm is sustained,
    not a single hot-row conflict.
-2. **SNS publish failure** for a warning or block notification
-   (`sns:Publish` denied, topic deleted). The warning marker is rolled back
-   so the retry re-sends; the batch is re-raised on purpose.
+2. **SNS publish failure** for a threshold warning (`sns:Publish` denied,
+   topic deleted). Every record in the batch is still metered and enforced;
+   the warning marker is rolled back and the invocation fails afterwards on
+   purpose, so the retry re-sends the warning (the log line `SNS
+   notifications failed; the batch was metered and will be retried` names
+   the subjects). A failed **block** notification does not fail the batch:
+   the block is already committed and is logged as `BLOCKED notification
+   could not be published`.
 3. **SSM parameter unreadable** at a cold start does **not** raise: the
    processor prices at the fallback and fires `pricing_fallback` instead.
 4. **A malformed or unexpected record shape** that the parser does not

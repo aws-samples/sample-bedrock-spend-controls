@@ -329,7 +329,7 @@ def check_toolchain(ctx: Context) -> CheckResult:
             fixes.append(fix)
         found.append(f"{tool}: {shown}")
 
-    external("node", NODE_MIN, "Node.js", "install Node.js 20 or newer (for example: nvm install 20)")
+    external("node", NODE_MIN, "Node.js", "install Node.js 22 (for example: nvm install 22)")
     external("npm", None, "npm", "install npm (it ships with Node.js)")
 
     python = _python_version()

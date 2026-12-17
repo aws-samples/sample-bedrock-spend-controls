@@ -325,6 +325,41 @@ def test_still_over_budget_stays_blocked(
     assert result["attached"] == 1
 
 
+def test_profile_keyed_model_budget_block_is_not_lifted(
+    fake_dynamodb, fake_sns, monkeypatch
+):
+    """Per-model usage is written under the base model ID; a workload
+    budget keyed on a profile ID must still see it, or the 5-minute pass
+    would lift the block and remove the deny while still over budget."""
+    _configure(
+        monkeypatch,
+        {"workload:payments": {"name": "payments", "role_arn": ROLE_ARN}},
+    )
+    _seed_workload_row(
+        fake_dynamodb,
+        "workload:payments",
+        status="blocked",
+        status_origin="automatic",
+        daily_usd_micro=100_000_000,
+        model_budgets={
+            "global.anthropic.opus": {
+                "daily_limits_enabled": True,
+                "daily_usd_micro": 2_000_000,
+                "daily_input_tokens": 0,
+                "daily_output_tokens": 0,
+            }
+        },
+    )
+    _seed_usage(fake_dynamodb, "workload:payments", cost_micro=3_000_000)
+    _seed_usage(fake_dynamodb, "workload:payments#model#anthropic.opus", cost_micro=3_000_000)
+    iam = FakeIAM()
+
+    result = _run(fake_dynamodb, fake_sns, iam)
+
+    assert result["unblocked"] == 0
+    assert result["attached"] == 1
+
+
 def test_blocked_without_role_is_skipped_and_alerted(
     fake_dynamodb, fake_sns, monkeypatch
 ):

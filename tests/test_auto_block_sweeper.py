@@ -122,6 +122,36 @@ def test_still_over_budget_today_stays_blocked(fake_dynamodb, fake_sns):
     assert _row(fake_dynamodb, "REVOCATION#alice") is None
 
 
+def test_model_budget_block_on_a_profile_id_stays_blocked(fake_dynamodb, fake_sns):
+    """The usage processor writes per-model usage under the base model ID;
+    a budget keyed on a profile ID (``us.<model>``) must still see it here,
+    or the sweeper (and the workload enforcer, which shares the criterion)
+    would lift a block that is still over budget."""
+    _seed_user(
+        fake_dynamodb,
+        "alice",
+        daily_usd_micro=100_000_000,
+        status_reason="auto: daily USD quota exhausted for model us.anthropic.opus in 2026-09-14",
+        model_budgets={
+            "us.anthropic.opus": {
+                "daily_limits_enabled": True,
+                "daily_usd_micro": 2_000_000,
+                "daily_input_tokens": 0,
+                "daily_output_tokens": 0,
+            }
+        },
+    )
+    _seed_usage(fake_dynamodb, "alice", cost_micro=3_000_000)
+    _seed_usage(fake_dynamodb, "alice#model#anthropic.opus", cost_micro=3_000_000)
+
+    result = _run(fake_dynamodb, fake_sns)
+
+    assert result["lifted"] == 0
+    assert result["still_blocked"] == 1
+    assert _row(fake_dynamodb, "alice")["status"] == "blocked"
+    assert _row(fake_dynamodb, "REVOCATION#alice") is None
+
+
 def test_daily_reset_does_not_lift_exhausted_monthly_budget(
     fake_dynamodb, fake_sns
 ):

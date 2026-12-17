@@ -17,7 +17,9 @@ record carries (input/output tokens, prompt-cache read/write tokens, image
 count) against the resolved catalog, and in **one `TransactWriteItems`**
 writes the `REQUEST#<requestId>` idempotency marker, the subject's daily
 ledger row, the subject's per-model daily row
-(`<subject>#model#<model_id>`), and, for subjects with rpm/tpm, the
+(`<subject>#model#<base model id>`: inference-profile prefixes such as
+`us.` or `global.` are stripped, so every variant of a model shares one
+row), and, for subjects with rpm/tpm, the
 per-minute `RATE#<subject>` counter for the minute in which the invocation
 **occurred** (four items). A `TransactionCanceledException` that is not a
 duplicate (hot row, conflict) is retried three times in-function with
@@ -78,7 +80,9 @@ start every request is priced at the conservative fallback and the
   markers make re-driving safe as long as their TTL has not passed.
 - **Check what a subject was charged for a day:**
   `aws dynamodb get-item --table-name <UsageTableName> --key '{"user_id":{"S":"<subject>"},"window":{"S":"YYYY-MM-DD"}}'`.
-  Per model: key `<subject>#model#<model_id>`. Flagged rows:
+  Per model: key `<subject>#model#<base model id>` (for example
+  `anthropic.claude-opus-4-7` for a `us.anthropic.claude-opus-4-7` call;
+  rows written before that keying use the ID as invoked). Flagged rows:
   `tools/unpriced_usage.py`.
 - **Force price refresh visibility:** the parameter cache is per container
   and 15 minutes; a redeploy or waiting is the only lever.

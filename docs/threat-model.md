@@ -131,8 +131,10 @@ under another identity.
 dev-only HS256 secret; `iss`, `aud`, `exp` enforced —
 `gateway/app/auth.py:JwtVerifier.verify`. Only the first configured
 audience is accepted on `/v1/credentials`; the console client's audience is
-honoured on `/admin/*` alone (`auth.py:accepted_audiences`), so a console
-login cannot vend. Discovery and JWKS URLs must be HTTPS
+the only one honoured on `/admin/*` (`auth.py:accepted_audiences`), so a
+console login cannot vend and an end-user token, which application backends
+hold by design, cannot be replayed against the admin API. The demo pool
+issues the two from separate clients (`DemoAppClient`, `DemoConsoleClient`). Discovery and JWKS URLs must be HTTPS
 (`test_auth.py::test_oidc_discovery_rejects_non_https_*`). The lease
 deadline is capped at the token's `exp` (`main.py:_reserve_permission_lease`,
 `expires_no_later_than=jwt_expiration`), so a replayed token cannot mint
@@ -232,11 +234,12 @@ policy and the permissions boundary, so `"*"` cannot add a model absent from
 `allowed_model_arns` (`session_policy.py` docstring; stack boundary). The
 role grants exactly `bedrock:CountTokens`, `InvokeModel`,
 `InvokeModelWithResponseStream`. Both the role policy and the boundary also
-carry an explicit `Deny` on `application-inference-profile/*` and
-`provisioned-model/*` and on `StartAsyncInvoke` /
+carry an explicit `Deny` on `application-inference-profile/*`,
+`provisioned-model/*`, and `imported-model/*` and on `StartAsyncInvoke` /
 `InvokeModelWithBidirectionalStream` (`vended_session_guardrails` in the
 stack), so even `allowed_model_arns: ["*"]` cannot reach a workload's
-profile, provisioned throughput, or an unmetered invoke path.
+profile, provisioned throughput, a Custom Model Import model, or an
+unmetered invoke path.
 **Status: Mitigated.**
 
 **T-07 · Elevation · Bearer-token bypass of the model allowlist.** Priority **High**.
@@ -538,9 +541,12 @@ A user adds themselves to the admin group at the IdP.
 (`admin_jwt_claim`/`admin_jwt_value`); IdP group membership is outside the
 sample. The Identity Pool rules mapping and the broker check the same claim,
 so a user outside the group receives no AWS credentials at all rather than a
-`403`, and the console audience is accepted on `/admin/*` only
+`403`, and the console audience is the only one accepted on `/admin/*`
 (`auth.py:accepted_audiences`), so even an admin login cannot vend Bedrock
-credentials. **Status: Accepted.**
+credentials and an admin's end-user token cannot reach the admin API. With
+your own issuer this needs `admin_ui_client_id` set to a separate SPA
+client; when the console shares the data-plane client the two scopes are
+one audience. **Status: Accepted.**
 
 **T-23 · Repudiation · Unaudited or replayed administrative change.** Priority **Medium**.
 > An administrator with a valid admin credential can change a limit or
@@ -694,21 +700,28 @@ already been compromised at the account level.
 `deploy/installer.yaml` creates a CodeBuild service role that can run `cdk
 bootstrap` (`cloudformation:*` on `CDKToolkit`, `iam:*`, `s3:*`, `ecr:*`, and
 SSM on the `cdk-hnb659fds-*` bootstrap names), assume the CDK bootstrap
-roles that `cdk deploy` uses, and read `BedrockSpendControls*` secrets for
-the smoke test. Whatever runs in the build runs with it.
-*Mitigation:* accepted as a single-use role. The deploy itself is performed
-by the CDK bootstrap roles (the CloudFormation execution role creates the
-stack); the role's write permissions are scoped to the bootstrap names and
-its smoke-test grants to `BedrockSpendControls-*` resources; it trusts
-`codebuild.amazonaws.com` only from this account's projects
+roles that `cdk deploy` uses, and read the `AdminApiKey*` secret for the
+smoke test. Together that is administrator access (a name prefix does not
+limit `iam:CreateRole` / `AttachRolePolicy`, and the bootstrap execution
+role is an administrator by default). Whatever runs in the build runs with it.
+*Mitigation:* accepted as a single-use, time-boxed role. Every write,
+assume-role, and smoke-test grant sits in `BuildRoleInstallWindowPolicy`
+behind a `DateLessThan aws:CurrentTime` condition on the deadline the
+`InstallerWindow` custom resource stamps three hours after each build start
+(the project's queue and build timeouts are 60 minutes each), so a finished
+install leaves a role that can only write its log and read stack state; the
+role trusts `codebuild.amazonaws.com` only for this stack's project
 (`aws:SourceAccount` / `aws:SourceArn`); the project runs one build at a
 time; and the role is deleted with the installer stack once the build has
 succeeded. `ExistingBuildRoleArn` lets an account supply its own, tighter
 role, and `GitRef` pins a reviewed tag (`deploy/installer.yaml` `BuildRole`,
-`InstallerProject`; `deploy/README.md` "Resources and IAM footprint";
-`tests/test_installer_template.py`). **Status: Accepted** — while the
-installer stack exists, any build started from it runs with these
-permissions; delete the stack after the install and review the `GitRef` it
+`BuildRoleInstallWindowPolicy`, `InstallerWindow`, `InstallerProject`;
+`deploy/README.md` "Resources and IAM footprint";
+`tests/test_installer_template.py`). **Status: Accepted** — during an
+install window, any build started from the project (including one a
+principal with `codebuild:StartBuild` starts with a buildspec override)
+runs with these permissions, and a rolled-back stack update reopens the
+window; delete the stack after the install and review the `GitRef` it
 clones.
 
 **T-33 · Tampering / Elevation · `curl | bash` installation.** Priority **Medium**.

@@ -55,13 +55,13 @@ saved run without questions
 | `invocation_log_group_name` | empty | An existing log group that already receives invocation logs. Setting it implies `manage_invocation_logging: false`; combining it with `true` fails synthesis |
 | `model_config` | `config/model-pricing.json` | Price catalog, overrides, and fallback ([pricing.md](pricing.md)) |
 | `jwt_issuer` | empty | OIDC issuer URL; must start with `https://` and requires `jwt_audience`. Empty creates the demo Cognito user pool |
-| `jwt_audience` | empty | Comma-separated audiences. The first entry is the data-plane audience and the only one accepted on `POST /v1/credentials`; later entries (the console client the stack appends) are accepted on `/admin/*` only. Required with `jwt_issuer` |
+| `jwt_audience` | empty | Comma-separated audiences. The first entry is the data-plane audience and the only one accepted on `POST /v1/credentials`; later entries (the console client the stack appends) are the only ones accepted on `/admin/*`. With a single entry both route families accept it. Required with `jwt_issuer` |
 | `jwt_jwks_url` | discovery | Explicit `https://` JWKS URL when OIDC discovery is unavailable; requires `jwt_issuer` |
 | `jwt_user_claim` | `sub` | Non-empty; the claim whose value is the quota subject |
 | `admin_jwt_claim` | empty | Claim that authorizes browser administrators; set together with `admin_jwt_value` |
 | `admin_jwt_value` | empty | Required value (or group) of `admin_jwt_claim` |
 | `admin_ui` | `false` | Hosts the console on CloudFront; requires both admin JWT keys; works with demo Cognito or your issuer |
-| `admin_ui_client_id` | empty | Your issuer only (`admin_ui: true` with `jwt_issuer`): the SPA's public OAuth client ID (defaults to `jwt_audience`) |
+| `admin_ui_client_id` | empty | Your issuer only (`admin_ui: true` with `jwt_issuer`): the SPA's public OAuth client ID (defaults to `jwt_audience`). Use a separate client so that end-user tokens cannot reach `/admin/*` |
 | `admin_ui_connect_origins` | `[]` | Your issuer only: extra `https://` origins without a trailing slash for the console's Content-Security-Policy (token endpoint on another origin) |
 | `admin_email` | empty | Demo Cognito only (`admin_ui: true`, empty `jwt_issuer`, `admin_jwt_claim: cognito:groups`): one email address (`name@domain`, no spaces). The stack creates the Cognito user `quota-admin` with this address, adds it to the `admin_jwt_value` group, and Cognito emails the temporary password; the user is kept on stack deletion, and an existing `quota-admin` is left alone on redeploy. Setting it with your own issuer or another admin claim fails synthesis. `install.sh --admin-email` and the one-click installer's `AdminEmail` set it ([DEPLOYMENT.md](../DEPLOYMENT.md#5-configure-the-demo-administrator)) |
 | `alert_email` | empty | Creates an SNS email subscription on the alerts topic |
@@ -166,10 +166,12 @@ foundation-model resource in every Region it routes to, hence the `*`
 Region in the `foundation-model` ARN; validate the complete policy for every
 profile you allow. Independently of the allowlist, the role policy and the
 permissions boundary carry an explicit `Deny` on
-`application-inference-profile/*` and `provisioned-model/*` resources and
-on `bedrock:StartAsyncInvoke` and `bedrock:InvokeModelWithBidirectionalStream`,
-so a vended session can never reach a workload's profile, provisioned
-throughput, or the two unmetered invoke paths, even with `["*"]`. Models
+`application-inference-profile/*`, `provisioned-model/*`, and
+`imported-model/*` resources and on `bedrock:StartAsyncInvoke` and
+`bedrock:InvokeModelWithBidirectionalStream`, so a vended session can never
+reach a workload's profile, provisioned throughput, a Custom Model Import
+model (billed by capacity time, not per token), or the two unmetered invoke
+paths, even with `["*"]`. Models
 used through those APIs are still worth excluding from the allowlist so
 that other principals cannot be confused about what is metered.
 

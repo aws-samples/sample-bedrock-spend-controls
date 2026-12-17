@@ -137,9 +137,20 @@ the same `daily`/`weekly`/`monthly` + `thresholds` shape as the subject
 limits: "user X gets $10/day in total but only $2/day of that may go to
 model Y". Rate limits are subject-level only.
 
+A budget covers **every inference-profile variant** of its model: a budget
+on `us.anthropic.claude-opus-4-7` also counts calls to
+`global.anthropic.claude-opus-4-7`, `eu.anthropic.claude-opus-4-7`, and the
+base `anthropic.claude-opus-4-7`, so switching profile IDs cannot sidestep
+it. Budgets on two variants of the same model each apply their own limit to
+that shared usage.
+
 The usage processor writes a second daily ledger row per (subject, day,
-model) in the same transaction as the subject row, for every model a
-subject uses, so a budget added mid-window includes usage already recorded.
+model) in the same transaction as the subject row, keyed on the base model
+ID (`<subject>#model#anthropic.claude-opus-4-7`), for every model a subject
+uses, so a budget added mid-window includes usage already recorded. Rows
+written before this keying, under the profile ID as invoked, still count
+toward a budget whose key is that same profile ID; other variants' older
+rows age out with their period.
 
 **Known limitation: a model budget breach blocks the whole subject.** The
 enforcement primitives act on the identity (revocation shards deny

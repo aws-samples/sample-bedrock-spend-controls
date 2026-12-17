@@ -8,4 +8,9 @@
 # process is started by the Web Adapter, so the shared quota-periods
 # layer must be added to PYTHONPATH explicitly.
 export PYTHONPATH="/opt/python${PYTHONPATH:+:$PYTHONPATH}"
-exec python -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8080}"
+#
+# Loopback only: the Web Adapter reaches the app on 127.0.0.1, and a local
+# dev run must not put the broker and admin API on the LAN. GATEWAY_HOST
+# overrides it deliberately (for example inside a container whose port is
+# published to 127.0.0.1 only).
+exec python -m uvicorn app.main:app --host "${GATEWAY_HOST:-127.0.0.1}" --port "${PORT:-8080}"

@@ -177,6 +177,10 @@ def _statements(role: dict) -> list[dict]:
     return statements
 
 
+def _window_statements(template: dict) -> list[dict]:
+    return template["Resources"]["BuildRoleInstallWindowPolicy"]["Properties"]["PolicyDocument"]["Statement"]
+
+
 def _sub_text(value: object) -> str:
     """The template string of a ``Fn::Sub`` (or a plain string)."""
     if isinstance(value, dict) and "Fn::Sub" in value:
@@ -224,6 +228,8 @@ def test_template_is_small_valid_yaml_with_the_expected_sections(text: str, temp
     assert set(template["Resources"]) == {
         "InstallerLogGroup",
         "BuildRole",
+        "BuildRoleInstallWindowPolicy",
+        "InstallerWindow",
         "InstallerProject",
         "StartBuildLogGroup",
         "StartBuildRole",
@@ -309,6 +315,7 @@ def test_codebuild_project_environment(template: dict, project: dict):
     assert project["Source"]["Type"] == "NO_SOURCE"
     assert project["Artifacts"] == {"Type": "NO_ARTIFACTS"}
     assert project["TimeoutInMinutes"] == 60
+    assert project["QueuedTimeoutInMinutes"] == 60
     assert project["ConcurrentBuildLimit"] == 1
     environment = project["Environment"]
     assert environment["Type"] == "LINUX_CONTAINER"
@@ -451,11 +458,15 @@ def test_build_role_trusts_codebuild_from_this_account_only(template: dict):
     assert trust[0]["Principal"] == {"Service": "codebuild.amazonaws.com"}
     assert trust[0]["Action"] == "sts:AssumeRole"
     assert trust[0]["Condition"]["StringEquals"]["aws:SourceAccount"] == {"Ref": "AWS::AccountId"}
-    assert ":codebuild:" in _sub_text(trust[0]["Condition"]["ArnLike"]["aws:SourceArn"])
+    # This stack's project only (named after the stack), not every project.
+    source_arn = _sub_text(trust[0]["Condition"]["ArnLike"]["aws:SourceArn"])
+    assert ":codebuild:" in source_arn
+    assert source_arn.endswith(":project/${AWS::StackName}")
+    assert template["Resources"]["InstallerProject"]["Properties"]["Name"] == {"Ref": "AWS::StackName"}
 
 
 def test_build_role_is_scoped_to_the_cdk_bootstrap_and_read_only_elsewhere(template: dict):
-    statements = _statements(template["Resources"]["BuildRole"])
+    statements = _statements(template["Resources"]["BuildRole"]) + _window_statements(template)
     assert all(statement["Effect"] == "Allow" for statement in statements)
     by_sid = {statement["Sid"]: statement for statement in statements}
 
@@ -526,13 +537,70 @@ def test_build_role_is_scoped_to_the_cdk_bootstrap_and_read_only_elsewhere(templ
     broker = by_sid["SmokeTestBrokerUrl"]
     assert _as_list(broker["Action"]) == ["lambda:InvokeFunctionUrl"]
     assert _sub_text(broker["Resource"]).endswith(f":function:{STACK_NAME}-*")
-    assert broker["Condition"] == {"StringEquals": {"lambda:FunctionUrlAuthType": "AWS_IAM"}}
+    assert broker["Condition"]["StringEquals"] == {"lambda:FunctionUrlAuthType": "AWS_IAM"}
     # IAM-authenticated Function URLs also evaluate lambda:InvokeFunction for
     # the call (the first live smoke test under CodeBuild got 403 without it).
     via_url = by_sid["SmokeTestBrokerFunction"]
     assert _as_list(via_url["Action"]) == ["lambda:InvokeFunction"]
     assert _sub_text(via_url["Resource"]).endswith(f":function:{STACK_NAME}-*")
-    assert via_url["Condition"] == {"Bool": {"lambda:InvokedViaFunctionUrl": "true"}}
+    assert via_url["Condition"]["Bool"] == {"lambda:InvokedViaFunctionUrl": "true"}
+
+
+def test_privileged_build_grants_expire_with_the_install_window(template: dict):
+    """The bootstrap, assume-role, recovery and smoke-test grants add up to
+    administrator access (cdk deploy). They sit in a separate policy whose
+    every statement stops matching at InstallerWindow.NotAfter, so a kept
+    installer stack leaves a role that can only write its log and read."""
+    window_deadline = {"Fn::GetAtt": ["InstallerWindow", "NotAfter"]}
+    policy = template["Resources"]["BuildRoleInstallWindowPolicy"]
+    assert policy["Type"] == "AWS::IAM::Policy"
+    assert policy["Condition"] == "CreateBuildRole"
+    assert policy["Properties"]["Roles"] == [{"Ref": "BuildRole"}]
+    window = _window_statements(template)
+    assert {statement["Sid"] for statement in window} == {
+        "AssumeCdkBootstrapRoles",
+        "BootstrapStack",
+        "BootstrapRoles",
+        "BootstrapBucket",
+        "BootstrapRepository",
+        "BootstrapVersionParameter",
+        "RecoverFailedCreate",
+        "RecoverRetainedLogGroup",
+        "SmokeTestAdminKey",
+        "SmokeTestCognitoUser",
+        "SmokeTestBrokerUrl",
+        "SmokeTestBrokerFunction",
+    }
+    for statement in window:
+        assert statement["Condition"]["DateLessThan"] == {"aws:CurrentTime": window_deadline}, statement["Sid"]
+
+    # What stays on the role without a deadline is log writes and reads.
+    inline = _statements(template["Resources"]["BuildRole"])
+    assert {statement["Sid"] for statement in inline} == {"WriteBuildLogs", "ReadStacks", "PreflightReadOnly"}
+    for statement in inline:
+        for action in _as_list(statement["Action"]):
+            service, verb = action.split(":", 1)
+            assert (service == "logs" and statement["Sid"] == "WriteBuildLogs") or re.match(
+                r"(Get|List|Describe|Simulate|Filter)", verb
+            ), action
+
+    # The window is reopened by exactly the updates that start a build, and
+    # outlasts the project's queue and build timeouts.
+    clock = template["Resources"]["InstallerWindow"]
+    assert clock["Type"] == "Custom::InstallerWindow"
+    assert clock["Condition"] == "CreateBuildRole"
+    assert clock["Properties"]["ServiceToken"] == {"Fn::GetAtt": ["StartBuildFunction", "Arn"]}
+    assert clock["Properties"]["Mode"] == "window"
+    run_installer = template["Resources"]["RunInstaller"]["Properties"]
+    assert clock["Properties"]["Trigger"] == run_installer["Trigger"]
+    project = template["Resources"]["InstallerProject"]["Properties"]
+    assert int(clock["Properties"]["WindowMinutes"]) >= (
+        project["QueuedTimeoutInMinutes"] + project["TimeoutInMinutes"]
+    )
+    # The build starts only after the window policy is in place.
+    assert run_installer["InstallWindow"] == {
+        "Fn::If": ["CreateBuildRole", {"Ref": "BuildRoleInstallWindowPolicy"}, ""]
+    }
 
 
 def test_start_build_role_can_only_start_and_read_the_project(template: dict):
@@ -675,7 +743,11 @@ def run_handler(lambda_code: str, monkeypatch):
         monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
         namespace: dict = {}
         exec(compile(lambda_code, "index.py", "exec"), namespace)  # noqa: S102 - the template's own code
-        context = SimpleNamespace(log_stream_name="2026/10/05/[$LATEST]0123456789abcdef", function_name="start-build")
+        context = SimpleNamespace(
+            log_stream_name="2026/10/05/[$LATEST]0123456789abcdef",
+            function_name="start-build",
+            invoked_function_arn=f"arn:aws:lambda:us-east-1:{EXAMPLE_ACCOUNT}:function:start-build",
+        )
         result = namespace["handler"](event, context)
         assert result is None
         return starts, puts
@@ -711,11 +783,60 @@ def test_handler_create_starts_the_build_and_reports_success(run_handler):
     assert BUILD_ID in body["Reason"]
 
 
+def test_handler_window_mode_returns_a_deadline_and_starts_nothing(run_handler):
+    from datetime import datetime, timedelta, timezone
+
+    for request_type in ("Create", "Update"):
+        event = _event(request_type, LogicalResourceId="InstallerWindow", PhysicalResourceId="install-window")
+        event["ResourceType"] = "Custom::InstallerWindow"
+        event["ResourceProperties"] = {
+            "ServiceToken": event["ResourceProperties"]["ServiceToken"],
+            "Mode": "window",
+            "WindowMinutes": "180",
+            "Trigger": event["ResourceProperties"]["Trigger"],
+        }
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        starts, puts = run_handler(event)
+        after = datetime.now(timezone.utc)
+        assert starts == []
+        body = puts[0]["body"]
+        assert body["Status"] == "SUCCESS"
+        assert body["PhysicalResourceId"] == "install-window"
+        not_after = datetime.strptime(body["Data"]["NotAfter"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        assert before + timedelta(minutes=180) <= not_after <= after + timedelta(minutes=180)
+
+
 def test_handler_update_starts_a_new_build(run_handler):
     starts, puts = run_handler(_event("Update", PhysicalResourceId="previous-build-id"))
     assert len(starts) == 1
     assert puts[0]["body"]["Status"] == "SUCCESS"
     assert puts[0]["body"]["PhysicalResourceId"] == BUILD_ID
+
+
+def test_handler_update_without_a_trigger_change_keeps_the_last_build(run_handler):
+    """Replacing the installer template with unchanged parameters (a new
+    custom-resource property, for example) must not re-run install.sh."""
+    event = _event("Update", PhysicalResourceId=BUILD_ID)
+    event["OldResourceProperties"] = {
+        **event["ResourceProperties"],
+        "InstallWindow": "",
+    }
+    starts, puts = run_handler(event)
+    assert starts == []
+    body = puts[0]["body"]
+    assert body["Status"] == "SUCCESS"
+    assert body["PhysicalResourceId"] == BUILD_ID
+    assert body["Data"]["BuildId"] == BUILD_ID
+    assert body["Data"]["BuildArn"] == f"arn:aws:codebuild:us-east-1:{EXAMPLE_ACCOUNT}:build/{BUILD_ID}"
+    assert body["Data"]["BuildUrl"].endswith("/?region=us-east-1")
+
+    # A changed trigger (RerunToken) still starts a new build.
+    event["OldResourceProperties"] = {
+        **event["ResourceProperties"],
+        "Trigger": {**event["ResourceProperties"]["Trigger"], "RerunToken": "before"},
+    }
+    starts, _ = run_handler(event)
+    assert len(starts) == 1
 
 
 def test_handler_delete_succeeds_without_starting_anything(run_handler):
