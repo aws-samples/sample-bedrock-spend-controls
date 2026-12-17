@@ -31,15 +31,19 @@ import boto3
 from boto3.dynamodb.types import TypeSerializer
 from botocore.exceptions import ClientError
 from bedrock_spend_controls.quota_periods import (
+    INFERENCE_PROFILE_PREFIXES,
+    LEDGER_COUNTERS,
     PERIODS,
     RATE_PERIOD,
     aggregate_daily_rows,
     calendar_windows,
+    canonical_model_id,
     default_thresholds,
     evaluate_limits,
     evaluate_model_budgets,
     limits_from_item as _layer_limits_from_item,
     merge_evaluations,
+    model_budget_ledger_subjects,
     model_budgets_from_item,
     model_ledger_subject,
     quota_reason,
@@ -505,10 +509,8 @@ def _parameter_prices(
 # always wins over this derivation. Geographic prefixes may carry a
 # provider uplift over the base rate (Claude: 10 %); ``global`` is priced
 # at the base rate by definition.
-_GEO_PROFILE_PREFIXES = frozenset(
-    {"us", "eu", "apac", "jp", "au", "ca", "sa", "us-gov"}
-)
-_PROFILE_PREFIXES = _GEO_PROFILE_PREFIXES | {"global"}
+_PROFILE_PREFIXES = INFERENCE_PROFILE_PREFIXES
+_GEO_PROFILE_PREFIXES = _PROFILE_PREFIXES - {"global"}
 
 
 def _price_for(
@@ -740,7 +742,11 @@ def _apply_usage(
             }
         },
         ledger_update(user_id),
-        ledger_update(model_ledger_subject(user_id, usage.model_id)),
+        # Keyed on the base model: every inference-profile variant of a model
+        # lands in one per-model row, so a model budget covers all of them.
+        ledger_update(
+            model_ledger_subject(user_id, canonical_model_id(usage.model_id))
+        ),
     ]
     if rate_limited:
         items.append(_rate_counter_update(usage_table_name, user_id, usage))
@@ -772,6 +778,17 @@ def _apply_usage(
                 raise
             _sleep(pause)
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+class NotificationDeliveryError(RuntimeError):
+    """An SNS threshold-warning notification could not be published.
+
+    Raised per subject and collected by the handler, which meters the rest of
+    the batch first and only then fails the invocation, so the Logs
+    subscription retries it (accounting is idempotent; released warning
+    markers are re-sent) and the usage processor's error alarm fires. One
+    subject's failed publish must never leave other subjects unmetered.
+    """
 
 
 def _notify(sns, subject: str, payload: dict) -> None:
@@ -833,12 +850,25 @@ def _model_budget_evaluation(usage_table, user: dict, user_id: str, now: datetim
     if not budgets:
         return evaluate_model_budgets({}, {}, now)
     usage_by_model = {
-        model_id: _current_usage(
-            usage_table, model_ledger_subject(user_id, model_id), now
-        )
+        model_id: _model_budget_usage(usage_table, user_id, model_id, now)
         for model_id in budgets
     }
     return evaluate_model_budgets(budgets, usage_by_model, now)
+
+
+def _model_budget_usage(usage_table, user_id: str, model_id: str, now: datetime) -> dict:
+    """Current totals a model budget is measured on: every inference-profile
+    variant of the model (``model_budget_ledger_subjects``)."""
+    subjects = model_budget_ledger_subjects(user_id, model_id)
+    if len(subjects) == 1:
+        return _current_usage(usage_table, subjects[0], now)
+    totals = [_current_usage(usage_table, subject, now) for subject in subjects]
+    merged = totals[0]
+    for extra in totals[1:]:
+        for period, values in extra.items():
+            for field in LEDGER_COUNTERS:
+                merged[period][field] = int(merged[period][field]) + int(values[field])
+    return merged
 
 
 def _current_rate_usage(usage_table, user_id: str, at: datetime) -> dict:
@@ -1034,33 +1064,48 @@ def _evaluate_quota(
                 )
             else:
                 subject_reason = f"reason={first.period}-{first.dimension}"
-            _notify(
-                sns,
-                f"[bedrock-spend-controls] BLOCKED {user_id} {subject_reason}",
-                {
-                    "user_id": user_id,
-                    "reason": auto_reason,
-                    "breaches": [
+            try:
+                _notify(
+                    sns,
+                    f"[bedrock-spend-controls] BLOCKED {user_id} {subject_reason}",
+                    {
+                        "user_id": user_id,
+                        "reason": auto_reason,
+                        "breaches": [
+                            {
+                                "period": breach.period,
+                                "dimension": breach.dimension,
+                                "usage": breach.usage,
+                                "limit": breach.limit,
+                                "at": breach.at_bps / 10_000,
+                                "window_start": breach.window.start.isoformat(),
+                                "resets_at": breach.window.end.isoformat(),
+                                **(
+                                    {"model_id": breach.model_id}
+                                    if breach.model_id is not None
+                                    else {}
+                                ),
+                            }
+                            for breach in evaluation.breaches
+                        ],
+                        "current_usage": current_usage,
+                        **({"rate_usage": rate_usage} if rate_usage else {}),
+                    },
+                )
+            except Exception as exc:
+                # The block is committed and a retry would not re-send it
+                # (the subject is already blocked), so failing the batch
+                # would only replay it into the DLQ. Log and move on.
+                print(
+                    json.dumps(
                         {
-                            "period": breach.period,
-                            "dimension": breach.dimension,
-                            "usage": breach.usage,
-                            "limit": breach.limit,
-                            "at": breach.at_bps / 10_000,
-                            "window_start": breach.window.start.isoformat(),
-                            "resets_at": breach.window.end.isoformat(),
-                            **(
-                                {"model_id": breach.model_id}
-                                if breach.model_id is not None
-                                else {}
-                            ),
+                            "level": "error",
+                            "message": "BLOCKED notification could not be published",
+                            "user_id": user_id,
+                            "error": f"{type(exc).__name__}: {exc}",
                         }
-                        for breach in evaluation.breaches
-                    ],
-                    "current_usage": current_usage,
-                    **({"rate_usage": rate_usage} if rate_usage else {}),
-                },
-            )
+                    )
+                )
         return "blocked"
 
     warned = False
@@ -1097,14 +1142,17 @@ def _evaluate_quota(
                     ),
                 },
             )
-        except Exception:
+        except Exception as exc:
             # The marker must not outlive a failed publish, or the warning
-            # is lost for the rest of the window. Release it and let the
-            # Logs subscription retry re-send.
+            # is lost for the rest of the window. Release it; the handler
+            # finishes metering the batch and then fails it, so the Logs
+            # subscription retry re-sends.
             _release_warning_marker(
                 users_table, user_id, marker, crossing.window.key
             )
-            raise
+            raise NotificationDeliveryError(
+                f"WARNING notification for {user_id} failed: {exc}"
+            ) from exc
         warned = True
     if warned:
         return "warned"
@@ -1352,6 +1400,7 @@ def handler(
         "unpriced": 0,
     }
     unresolved: set[str] = set()
+    notification_failures: list[NotificationDeliveryError] = []
     workload_profiles = _workload_profiles()
     for log_event in _decode_subscription(event):
         usage = _parse_invocation(
@@ -1408,14 +1457,18 @@ def handler(
         # A duplicate delivery may be retrying after accounting committed but
         # status convergence failed. Re-evaluate without incrementing or
         # re-emitting usage so the retry repairs enforcement.
-        _evaluate_quota(
-            client,
-            users_table,
-            usage_table,
-            sns,
-            user_id,
-            occurred_at=usage.occurred_at,
-        )
+        try:
+            _evaluate_quota(
+                client,
+                users_table,
+                usage_table,
+                sns,
+                user_id,
+                occurred_at=usage.occurred_at,
+            )
+        except NotificationDeliveryError as exc:
+            # Keep metering and enforcing every other record first.
+            notification_failures.append(exc)
 
     result["unresolved_sessions"] = sorted(unresolved)
     if unresolved:
@@ -1428,4 +1481,19 @@ def handler(
                 }
             )
         )
+    if notification_failures:
+        print(
+            json.dumps(
+                {
+                    "level": "error",
+                    "message": "SNS notifications failed; the batch was metered and will be retried",
+                    "failures": [str(failure) for failure in notification_failures],
+                }
+            )
+        )
+        raise NotificationDeliveryError(
+            f"{len(notification_failures)} notification(s) failed after the "
+            "batch was metered; failing the invocation so the Logs "
+            "subscription retries them"
+        ) from notification_failures[0]
     return result

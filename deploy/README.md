@@ -86,7 +86,8 @@ fails with a clear error instead of running two installs at once.
 |---|---|
 | `InstallerLogGroup` | `/aws/codebuild/<stack name>`, 30-day retention, the build output. |
 | `BuildRole` (unless `ExistingBuildRoleArn`) | CodeBuild service role, described below. |
-| `InstallerProject` | The CodeBuild project (inline buildspec, `NO_SOURCE`, 60-minute timeout). |
+| `BuildRoleInstallWindowPolicy`, `InstallerWindow` (unless `ExistingBuildRoleArn`) | The role's bootstrap, deploy and smoke-test grants, valid only until the deadline `Custom::InstallerWindow` stamps (three hours after each build start). |
+| `InstallerProject` | The CodeBuild project (inline buildspec, `NO_SOURCE`, 60-minute queue and build timeouts). |
 | `StartBuildLogGroup`, `StartBuildRole`, `StartBuildFunction` | The custom resource's Lambda function (Python 3.12, inline code); its role may only write its own logs and call `codebuild:StartBuild` / `BatchGetBuilds` on the project. |
 | `RunInstaller` | `Custom::RunInstaller`: starts the build on create and update, does nothing on delete. |
 
@@ -95,7 +96,19 @@ fails with a clear error instead of running two installs at once.
 bucket, ECR repository and SSM parameter) and it assumes the CDK bootstrap
 roles that `cdk deploy` uses to create a stack full of IAM roles, Lambda
 functions, Cognito, CloudFront, DynamoDB, SQS, SNS and Bedrock logging
-resources. Its policy is scoped to those names where AWS allows it:
+resources. Together these grants amount to administrator access, so they
+are **time-boxed**: every statement below except the read-only and log ones
+sits in `BuildRoleInstallWindowPolicy` with a `DateLessThan aws:CurrentTime`
+condition on the deadline `InstallerWindow` returns, three hours after the
+build was last started. Once it passes, the role can only write its log and
+read stack state, even if the installer stack is kept. A stack update that
+re-runs the installer opens a new window before the build starts; *Retry
+build* in the CodeBuild console after the window has closed fails with
+`AccessDenied` (change `RerunToken` instead). A stack update that changes
+none of those parameters (a new template version, `ComputeType`) starts no
+build. A rolled-back update also stamps a new deadline, so delete the
+installer stack rather than keep it once the install has succeeded. The statements are scoped to
+those names where AWS allows it:
 
 - `sts:AssumeRole` on `role/cdk-hnb659fds-*` (the CDK deploy, file-publishing,
   image-publishing and lookup roles; the CloudFormation execution role does
@@ -120,8 +133,8 @@ resources. Its policy is scoped to those names where AWS allows it:
   be updated) and `logs:DeleteLogGroup` on the retained
   `/bedrock/spend-controls/model-invocations` group only.
 
-The role trusts `codebuild.amazonaws.com` only from this account's CodeBuild
-projects (`aws:SourceAccount` / `aws:SourceArn`). Accounts whose existing CDK
+The role trusts `codebuild.amazonaws.com` only for this stack's CodeBuild
+project (`aws:SourceAccount` / `aws:SourceArn`). Accounts whose existing CDK
 bootstrap uses a customer managed KMS key or a non-default qualifier need a
 role with the matching permissions: pass it as `ExistingBuildRoleArn` (it
 must trust `codebuild.amazonaws.com` and hold the permissions above,

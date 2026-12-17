@@ -208,8 +208,9 @@ export ADMIN_KEY=$(aws secretsmanager get-secret-value \
 ```
 
 Other outputs you will use: `AdminUiUrl`, `AdminUsername` (with
-`admin_email`, step 5), `DemoUserPoolId`, `DemoUserPoolClientId`,
-`AdminIdentityPoolId`, `BedrockUserRoleArn`, `DenyDirectBedrockPolicyArn`,
+`admin_email`, step 5), `DemoUserPoolId`, `DemoUserPoolClientId` (end-user
+tokens for `/v1/credentials`), `DemoConsoleClientId` (the console's
+sign-in client; its tokens work on `/admin/*` only), `AdminIdentityPoolId`, `BedrockUserRoleArn`, `DenyDirectBedrockPolicyArn`,
 `EmergencyDenyPolicyArn`, `EmergencyKeySecretArn`, `AlertTopicArn`,
 `UsersTableName`, `UsageTableName`, `BrokerApiRoleArn`,
 `InvocationLogGroup`, `ModelPricesParameterName` (the SSM parameter holding
@@ -583,11 +584,14 @@ Function URL at all.
 }
 ```
 
-- `admin_ui_client_id` is the SPA's public OAuth client in your IdP; omit it
-  when the console shares the `jwt_audience` client. The broker accepts the
-  console audience on `/admin/*` only: `jwt_audience` (the first configured
-  audience) is the only one honoured on `POST /v1/credentials`, so a console
-  login can never vend Bedrock credentials.
+- `admin_ui_client_id` is the SPA's public OAuth client in your IdP. Prefer
+  a client separate from `jwt_audience`: the broker then honours the console
+  audience only on `/admin/*` and `jwt_audience` (the first configured
+  audience) only on `POST /v1/credentials`, so a console login can never
+  vend Bedrock credentials and an end-user token, which your application
+  backends hold, can never reach the admin API. Omitting it makes the
+  console share the `jwt_audience` client, and the two scopes become one
+  audience.
 - After the first deploy, register the `AdminUiCallbackUrl` output as the
   redirect URI on that client. The CloudFront URL exists only after
   deployment, so this is a second step.

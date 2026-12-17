@@ -11,7 +11,7 @@ by a principal allowed to invoke the URL (`invoker_principal_arns`).
 | Route family | Additional header | Who |
 |---|---|---|
 | `POST /v1/credentials` | `X-Quota-User-Token: <end-user JWT>` with the data-plane audience (the first entry of `jwt_audience`) | Application backends listed in `invoker_principal_arns` |
-| `/admin/*` (routine) | `X-Quota-Admin-Key: <shared key>` from `AdminKeySecretArn`, **or** `X-Quota-User-Token: <admin JWT>` whose `admin_jwt_claim` contains `admin_jwt_value`. The console client's audience is accepted here and nowhere else, so a console login cannot vend | CLI and backends (key); console (JWT) |
+| `/admin/*` (routine) | `X-Quota-Admin-Key: <shared key>` from `AdminKeySecretArn`, **or** `X-Quota-User-Token: <admin JWT>` whose `admin_jwt_claim` contains `admin_jwt_value`. Only the console client's audience is accepted here, and nowhere else, so a console login cannot vend and an end-user token cannot administer (with a single configured audience the two coincide) | CLI and backends (key); console (JWT) |
 | `POST /admin/emergency-stop` | `X-Quota-Emergency-Key: <break-glass key>` from `EmergencyKeySecretArn`; an admin JWT may accompany it (the console sends its login), in which case the audited `actor` is `<admin sub> (emergency-shared-key)` instead of `emergency-shared-key` | Operators only; routine credentials are refused |
 | `GET /healthz` | none | Anyone who can invoke the URL |
 

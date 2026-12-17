@@ -62,18 +62,23 @@ def test_audience_enforced_when_configured(monkeypatch):
 def test_console_audience_is_accepted_only_in_admin_scope(monkeypatch):
     """Comma-separated audiences: the first is the data plane's, later
     entries (the admin console's client id) count only for /admin/*. A
-    console login must not be enough to vend credentials."""
+    console login must not be enough to vend credentials, and an end-user
+    token (which application backends hold) must not reach the admin API."""
     monkeypatch.setenv("JWT_AUDIENCE", "data-plane-client, admin-ui-client")
     monkeypatch.setattr(auth_module, "settings", Settings())
     data_plane = make_jwt(extra={"aud": "data-plane-client"})
     console = make_jwt(extra={"aud": "admin-ui-client"})
 
+    assert JwtVerifier.accepted_audiences("data-plane") == ["data-plane-client"]
+    assert JwtVerifier.accepted_audiences("admin") == ["admin-ui-client"]
+
     assert JwtVerifier().verify(data_plane).user_id == "alice"
     with pytest.raises(JwtError, match="audience"):
         JwtVerifier().verify(console)
 
-    for token in (data_plane, console):
-        assert JwtVerifier().verify(token, scope="admin").user_id == "alice"
+    assert JwtVerifier().verify(console, scope="admin").user_id == "alice"
+    with pytest.raises(JwtError, match="audience"):
+        JwtVerifier().verify(data_plane, scope="admin")
 
     for scope in ("data-plane", "admin"):
         with pytest.raises(JwtError, match="audience"):

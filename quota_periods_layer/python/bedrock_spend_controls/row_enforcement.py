@@ -28,8 +28,8 @@ from .quota_periods import (
     evaluate_model_budgets,
     limits_from_item,
     merge_evaluations,
+    model_budget_ledger_subjects,
     model_budgets_from_item,
-    model_ledger_subject,
     rate_limits_enabled,
     rate_limits_from_item,
     rate_row_key,
@@ -108,11 +108,16 @@ def over_budget(
     defaults = default_thresholds(warn_threshold)
     limits = limits_from_item(item, default_thresholds_list=defaults)
     budgets = model_budgets_from_item(item, default_thresholds_list=defaults)
+    # Same partitions the usage processor and the broker measure a model
+    # budget on (every inference-profile variant of the model), so the lift
+    # criterion here can never see less usage than the block criterion.
     usage_by_model = {
         model_id: aggregate_daily_rows(
-            ledger_rows(
-                usage_table, model_ledger_subject(user_id, model_id), start, end
-            ),
+            [
+                row
+                for subject in model_budget_ledger_subjects(user_id, model_id)
+                for row in ledger_rows(usage_table, subject, start, end)
+            ],
             now,
         )
         for model_id in budgets

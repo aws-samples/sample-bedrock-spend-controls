@@ -87,7 +87,7 @@ the seven trust boundaries used by the threat model, rendered as
 
 - An AWS account with Amazon Bedrock model access in the target Region.
 - AWS CLI with an authorized profile; permission to bootstrap and deploy CDK.
-- Node.js 20 or later and npm (CDK CLI and the admin console build).
+- Node.js 20.19 or later (22 recommended) and npm (CDK CLI and the admin console build).
 - Python 3.12 or later on the deploy host with `pip3` available. The broker
   is bundled on the host with pinned manylinux wheels; Docker or Finch is
   used only as an automatic fallback (`CDK_DOCKER=finch` for Finch).
@@ -117,7 +117,7 @@ job that clones this repository and runs `install.sh`; the stack completes
 within a minute and the install takes 15 to 25 more (watch it with the
 stack's `WatchCommand` output).
 
-Or, from CloudShell or a terminal with Node.js 20 or later, Python 3.12 or
+Or, from CloudShell or a terminal with Node.js 20.19 or later, Python 3.12 or
 later, and the AWS CLI:
 
 ```bash
@@ -275,8 +275,9 @@ detail.
   `block` entry is an **alert-only** budget.
 - Optional **rate limits** (`rpm`, `tpm`) count metered requests and uncached
   tokens per UTC minute and block through the same automatic path.
-- Optional **per-model budgets** cap one model inside the subject's total.
-  Known limitation: a model budget breach blocks the whole subject, because
+- Optional **per-model budgets** cap one model inside the subject's total,
+  across every inference-profile variant of it (`us.`, `eu.`, `global.`,
+  ...). Known limitation: a model budget breach blocks the whole subject, because
   enforcement acts on the identity, not the model.
 - Automatic blocks lift by themselves once every enabled period is under
   quota again: at the next vend, on the workload enforcer's pass, or in the
@@ -350,9 +351,9 @@ inference spend itself is what the solution meters and is not included.
 - The vended role receives only Runtime actions on `allowed_model_arns`,
   capped by a managed permissions boundary. Lease session policies can only
   narrow it further. Both the role policy and the boundary carry an explicit
-  deny on application inference profiles and provisioned models and on the
-  unmetered `StartAsyncInvoke` / `InvokeModelWithBidirectionalStream` paths,
-  so a vended session cannot reach a workload's profile or spend unmetered
+  deny on application inference profiles, provisioned models, and Custom
+  Model Import models and on the unmetered `StartAsyncInvoke` /
+  `InvokeModelWithBidirectionalStream` paths, so a vended session cannot reach a workload's profile or spend unmetered
   even with `allowed_model_arns: ["*"]`.
 - The vended role's trust policy requires `sts:SourceIdentity`: the broker
   is the only principal that may assume it, and only while stamping the
@@ -368,7 +369,9 @@ inference spend itself is what the solution meters and is not included.
   an Identity Pool rules mapping on `admin_jwt_claim` / `admin_jwt_value`;
   anyone else who can sign in to the client receives no role and cannot
   reach the Function URL. A console login token is accepted on `/admin/*`
-  only and can never vend Bedrock credentials.
+  only and can never vend Bedrock credentials; an end-user token is accepted
+  on `/v1/credentials` only and can never reach the admin API (the demo pool
+  issues the two from separate clients).
 
 **Quotas only hold if no other principal can call Bedrock directly.**
 Production applies an SCP (example in [DEPLOYMENT.md](DEPLOYMENT.md#5-prevent-bypass)),
