@@ -21,6 +21,7 @@ admin console's and are the only ones honoured on the admin routes (see
 """
 
 import json
+import logging
 from dataclasses import dataclass
 from typing import Literal
 from urllib.error import URLError
@@ -30,6 +31,8 @@ from urllib.request import urlopen
 import jwt as pyjwt
 
 from .config import settings
+
+logger = logging.getLogger("bedrock_spend_controls.gateway")
 
 USER_TOKEN_HEADER = "x-quota-user-token"  # nosec B105  # header name, not a credential
 
@@ -124,7 +127,10 @@ def discover_jwks_url(issuer: str) -> str:
         with urlopen(discovery_url, timeout=5) as response:  # nosec B310  # nosemgrep
             document = json.load(response)
     except (OSError, URLError, ValueError, TypeError) as exc:
-        raise JwtError(f"could not load OIDC discovery document: {exc}") from exc
+        # The network or parse error names internal hosts and resolver
+        # detail; it goes to the logs, not to an unauthenticated caller.
+        logger.warning("OIDC discovery from %s failed: %s", discovery_url, exc)
+        raise JwtError("could not load the issuer's OIDC discovery document") from exc
     jwks_uri = document.get("jwks_uri") if isinstance(document, dict) else None
     if not isinstance(jwks_uri, str) or not jwks_uri:
         raise JwtError("OIDC discovery document does not contain a valid jwks_uri")
@@ -155,6 +161,11 @@ class JwtVerifier:
             )
         try:
             return self._jwks_client.get_signing_key_from_jwt(token)
+        except pyjwt.PyJWKClientConnectionError as exc:
+            # A fetch failure is a gateway-side fault whose text carries the
+            # JWKS URL error; log it and return a fixed reason.
+            logger.warning("JWKS fetch failed: %s", exc)
+            raise JwtError("could not fetch the issuer's signing keys") from exc
         except pyjwt.PyJWTError as exc:
             raise JwtError(f"invalid token: {exc}") from exc
 

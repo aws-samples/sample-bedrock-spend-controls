@@ -24,6 +24,7 @@ from fastapi.responses import JSONResponse
 from bedrock_spend_controls.quota_periods import (
     PERIODS,
     RATE_DIMENSIONS,
+    InvalidInputError,
     calendar_window,
     normalize_thresholds,
     period_for_start,
@@ -177,6 +178,22 @@ def _error(
     )
 
 
+def _caller_message(exc: ValueError) -> str:
+    """The text of a rejected input that is safe to return to the caller.
+
+    Only an ``InvalidInputError`` carries a message written for the caller.
+    Any other ``ValueError`` is an internal fault whose text can name
+    internals (clock, jitter, stdlib parsing), so it stays in the logs and
+    the caller gets a generic message.
+    """
+    if isinstance(exc, InvalidInputError):
+        return exc.public_message
+    logger.error(
+        "request rejected by an unexpected %s", type(exc).__name__, exc_info=exc
+    )
+    return "The request contains an invalid value."
+
+
 def _authenticate(
     request: Request,
 ) -> tuple[UserRecord | None, Identity | None, str]:
@@ -190,7 +207,7 @@ def _authenticate(
     try:
         validate_user_id(identity.user_id)
     except ValueError as exc:
-        return None, None, str(exc)
+        return None, None, _caller_message(exc)
     if identity.user_id.startswith(WORKLOAD_USER_ID_PREFIX):
         # Workload budgets are attributed by inference profile and enforced
         # on the workload's own IAM principal; a JWT claiming the namespace
@@ -321,7 +338,7 @@ def _reserve_permission_lease(
             "lease_expired",
         )
     except ValueError as exc:
-        return None, _error(400, str(exc), "invalid_lease")
+        return None, _error(400, _caller_message(exc), "invalid_lease")
     return reservation, None
 
 
@@ -1013,7 +1030,7 @@ def _parse_limits(
                     raw_period["thresholds"], name=f"limits.{period}.thresholds"
                 )
             except ValueError as exc:
-                return {}, str(exc)
+                return {}, _caller_message(exc)
         values[period] = period_values
     if with_defaults and not any(value is not None for value in values.values()):
         return {}, "At least one quota period must be enabled."
@@ -1040,7 +1057,7 @@ async def create_user(request: Request) -> Response:
     try:
         validate_user_id(user_id)
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     if _is_workload_id(user_id):
         # Workload rows are created by metering from the deployed roster; a
         # hand-made one would be an unregistered orphan nothing enforces.
@@ -1744,7 +1761,7 @@ async def admin_audit(
         try:
             validate_user_id(user_id)
         except ValueError as exc:
-            return _error(400, str(exc), "invalid_request_error")
+            return _error(400, _caller_message(exc), "invalid_request_error")
     try:
         events, next_cursor = store().list_admin_audit_page(
             user_id=user_id, limit=limit, cursor=cursor
@@ -1928,7 +1945,7 @@ async def set_enforcement(request: Request) -> Response:
             idempotency_key=request_id,
         )
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     except IdempotencyConflict:
         return _error(
             409,
@@ -2172,7 +2189,7 @@ def _canonical_user_id_error(
     try:
         validate_user_id(user_id)
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     return None
 
 
@@ -2223,7 +2240,7 @@ def _user_usage_history_response(
             period_for_start(period, start)
             period_for_start(period, end)
         except ValueError as exc:
-            return _error(400, str(exc), "invalid_date_range")
+            return _error(400, _caller_message(exc), "invalid_date_range")
     date_range, range_error = _usage_history_range(start, end)
     if range_error is not None:
         return range_error
@@ -2318,7 +2335,7 @@ def _user_usage_response(
     try:
         usage = store().get_period_usage(user_id, period, window)
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     return JSONResponse({"user_id": user_id, **_period_usage_json(usage)})
 
 
@@ -2603,7 +2620,7 @@ async def _model_budget_mutation(
     try:
         model_id = validate_model_id(model_id)
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     current = store().get_user(user_id)
     if current is None:
         return _error(404, f"User '{user_id}' was not found.", "not_found")
@@ -2693,7 +2710,7 @@ async def _model_budget_mutation(
             )
         return _error(404, f"User '{user_id}' was not found.", "not_found")
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     except ClientError:
         return _transaction_unavailable()
     user = result.user
@@ -2750,7 +2767,7 @@ async def canonical_user_model_usage(
     try:
         model_id = validate_model_id(model_id)
     except ValueError as exc:
-        return _error(400, str(exc), "invalid_request_error")
+        return _error(400, _caller_message(exc), "invalid_request_error")
     if store().get_user(user_id) is None:
         return _error(404, f"User '{user_id}' was not found.", "not_found")
     usage = store().get_model_usage(user_id, model_id)

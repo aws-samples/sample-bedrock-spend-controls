@@ -1333,6 +1333,53 @@ def test_admin_managed_login_uses_a_separate_console_client():
     assert "DemoUserPool1AB98549" in json.dumps(providers[0]["ProviderName"])
 
 
+def _render_intrinsics(value) -> str:
+    """Flatten ``Fn::Join`` so a synthesized value can be parsed.
+
+    ``AWS::URLSuffix`` renders as its commercial-partition value and any
+    other intrinsic as ``{token}``, so tests compare whole values instead
+    of searching for a substring.
+    """
+    if isinstance(value, str):
+        return value
+    if value == {"Ref": "AWS::URLSuffix"}:
+        return "amazonaws.com"
+    if isinstance(value, dict) and "Fn::Join" in value:
+        separator, parts = value["Fn::Join"]
+        return separator.join(_render_intrinsics(part) for part in parts)
+    return "{token}"
+
+
+def _admin_ui_csp_directives(template: Template) -> dict[str, list[str]]:
+    policy = next(
+        iter(
+            template.find_resources(
+                "AWS::CloudFront::ResponseHeadersPolicy"
+            ).values()
+        )
+    )
+    csp = policy["Properties"]["ResponseHeadersPolicyConfig"][
+        "SecurityHeadersConfig"
+    ]["ContentSecurityPolicy"]["ContentSecurityPolicy"]
+    directives = {}
+    for directive in _render_intrinsics(csp).split(";"):
+        name, *sources = directive.split()
+        directives[name] = sources
+    return directives
+
+
+def _admin_ui_runtime_config(template: Template) -> dict:
+    """Decode the ``config.js`` object the custom resource writes."""
+    properties = template.to_json()["Resources"][
+        "AdminUiRuntimeConfigFB2880AD"
+    ]["Properties"]
+    call = json.loads(_render_intrinsics(properties["Create"]))
+    body = call["parameters"]["Body"]
+    prefix, suffix = "window.QUOTA_ADMIN_CONFIG = ", ";\n"
+    assert body.startswith(prefix) and body.endswith(suffix)
+    return json.loads(body[len(prefix) : -len(suffix)])
+
+
 def _role_attachment(template: Template) -> dict:
     return next(
         iter(
@@ -1472,13 +1519,24 @@ def test_admin_runtime_config_security_headers_and_cors_have_no_secrets_or_cycle
         "Preload": True,
     }
     csp = json.dumps(security["ContentSecurityPolicy"])
-    assert "default-src 'self'" in csp
-    assert "frame-ancestors 'none'" in csp
-    assert "https://*.lambda-url.us-east-1.on.aws" in csp
-    assert "cognito-identity.us-east-1." in csp
-    # The SPA fetches the OIDC discovery document from the pool issuer.
-    assert "cognito-idp.us-east-1." in csp
-    assert "amazoncognito.com" in csp
+    assert _admin_ui_csp_directives(template) == {
+        "default-src": ["'self'"],
+        "base-uri": ["'none'"],
+        "object-src": ["'none'"],
+        "frame-ancestors": ["'none'"],
+        "form-action": ["'self'"],
+        "img-src": ["'self'", "data:"],
+        "connect-src": [
+            "'self'",
+            "https://*.lambda-url.us-east-1.on.aws",
+            "https://cognito-identity.us-east-1.amazonaws.com",
+            # The SPA fetches the OIDC discovery document from the pool
+            # issuer and redeems the code on the managed-login domain.
+            "https://cognito-idp.us-east-1.amazonaws.com",
+            "https://*.auth.us-east-1.amazoncognito.com",
+            "https://*.auth.us-east-1.amazoncognito.com.cn",
+        ],
+    }
     assert "BrokerApiFnFunctionUrl" not in csp
     csp_parts = security["ContentSecurityPolicy"]["ContentSecurityPolicy"][
         "Fn::Join"
@@ -2099,33 +2157,24 @@ def test_admin_ui_with_byo_issuer_federates_through_an_oidc_provider():
     )
     assert identity_pool["Properties"]["OpenIdConnectProviderARNs"]
 
-    resources = template.to_json()["Resources"]
-    runtime_config_json = json.dumps(
-        resources["AdminUiRuntimeConfigFB2880AD"]["Properties"]
-    )
-    assert "https://idp.example.com" in runtime_config_json
-    assert "spa-client" in runtime_config_json
-    assert "issuer" in runtime_config_json
-    assert "cognitoDomain" not in runtime_config_json
+    # config.js points the SPA at the corporate issuer; no Cognito keys.
+    assert _admin_ui_runtime_config(template) == {
+        "gatewayUrl": "{token}",
+        "region": "us-east-1",
+        "issuer": "https://idp.example.com",
+        "clientId": "spa-client",
+        "identityPoolId": "{token}",
+    }
 
     # CSP allows the issuer origin and the extra token-endpoint origin, and
     # keeps the demo-only Cognito hosts out.
-    policy = next(
-        iter(
-            template.find_resources(
-                "AWS::CloudFront::ResponseHeadersPolicy"
-            ).values()
-        )
-    )
-    csp = json.dumps(
-        policy["Properties"]["ResponseHeadersPolicyConfig"][
-            "SecurityHeadersConfig"
-        ]["ContentSecurityPolicy"]
-    )
-    assert "https://idp.example.com" in csp
-    assert "https://login.example.com" in csp
-    assert "amazoncognito.com" not in csp
-    assert "cognito-identity.us-east-1." in csp
+    assert _admin_ui_csp_directives(template)["connect-src"] == [
+        "'self'",
+        "https://*.lambda-url.us-east-1.on.aws",
+        "https://cognito-identity.us-east-1.amazonaws.com",
+        "https://idp.example.com",
+        "https://login.example.com",
+    ]
 
     # The broker accepts both the data-plane and the SPA audiences.
     broker = next(

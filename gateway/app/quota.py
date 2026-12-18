@@ -51,6 +51,7 @@ from bedrock_spend_controls.quota_periods import (
     MODEL_BUDGETS_ATTRIBUTE,
     PERIODS,
     RATE_DIMENSIONS,
+    InvalidInputError,
     QuotaEvaluation,
     aggregate_daily_rows,
     calendar_window,
@@ -100,13 +101,13 @@ def validate_user_id(user_id: str) -> str:
     if not user_id or any(
         user_id.startswith(prefix) for prefix in RESERVED_USER_ID_PREFIXES
     ):
-        raise ValueError("user identity uses a reserved internal prefix")
+        raise InvalidInputError("user identity uses a reserved internal prefix")
     # '#' is the ledger key separator: the per-model ledger for subject
     # ``bob`` and model ``m`` lives under ``bob#model#m``, so an identity
     # containing '#' could alias another subject's rows. '/', '@' and ':'
     # (path-like, email and tenant-scoped identities) stay allowed.
     if "#" in user_id:
-        raise ValueError("user identity must not contain '#'")
+        raise InvalidInputError("user identity must not contain '#'")
     return user_id
 
 
@@ -619,7 +620,7 @@ class QuotaStore:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("lease clock must be timezone-aware")
         if not lease_id or len(lease_id) > 128:
-            raise ValueError("lease ID must contain 1 to 128 characters")
+            raise InvalidInputError("lease ID must contain 1 to 128 characters")
         self._consume_vend_rate(user_id, now)
 
         item = self._users.get_item(
@@ -809,7 +810,7 @@ class QuotaStore:
         cutting blocked identities regardless of the dial.
         """
         if seconds not in VALID_PERMISSION_LEASE_SECONDS:
-            raise ValueError(
+            raise InvalidInputError(
                 "permission_lease_seconds must be one of "
                 f"{sorted(VALID_PERMISSION_LEASE_SECONDS)}; got {seconds}"
             )
@@ -818,7 +819,7 @@ class QuotaStore:
             + settings.refresh_jitter_seconds
         )
         if seconds <= floor:
-            raise ValueError(
+            raise InvalidInputError(
                 "permission_lease_seconds must exceed refresh_overlap"
                 f"+jitter ({floor}s) or leases could never refresh"
             )

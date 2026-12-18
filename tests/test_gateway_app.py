@@ -193,6 +193,47 @@ def test_reserved_internal_identity_prefixes_are_rejected(client):
     assert not store.emergency_stop_active()
     assert broker.users == []
 
+
+def test_validation_messages_reach_the_caller_but_internal_errors_do_not(
+    client, monkeypatch, caplog
+):
+    """Only an InvalidInputError is written for the caller. Any other
+    ValueError reaching a handler is an internal fault: its text stays in
+    the logs and the caller gets a generic 400."""
+    api, store, broker = client
+
+    too_long = api.post(
+        "/v1/credentials",
+        headers={
+            "Authorization": f"Bearer {make_jwt('alice')}",
+            "X-Quota-Lease-Id": "x" * 129,
+        },
+    )
+    assert too_long.status_code == 400
+    assert too_long.json()["error"] == {
+        "message": "lease ID must contain 1 to 128 characters",
+        "type": "invalid_lease",
+        "code": "invalid_lease",
+    }
+
+    def internal_fault(*args, **kwargs):
+        raise ValueError("lease clock must be timezone-aware")
+
+    monkeypatch.setattr(store, "reserve_lease", internal_fault)
+    with caplog.at_level("ERROR", logger="bedrock_spend_controls.gateway"):
+        response = _vend(api, make_jwt("alice"))
+
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == (
+        "The request contains an invalid value."
+    )
+    assert "clock" not in response.text
+    assert any(
+        record.exc_info and "clock" in str(record.exc_info[1])
+        for record in caplog.records
+    )
+    assert broker.users == []
+
     created = api.post(
         "/admin/users",
         json={
