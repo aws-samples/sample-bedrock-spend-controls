@@ -31,6 +31,19 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Iterable, Mapping
 
 
+class InvalidInputError(ValueError):
+    """A rejected input whose message is written for the API caller.
+
+    The gateway returns ``public_message`` in its 400 response. Any other
+    ``ValueError`` is an internal fault whose text can name internals, so
+    the gateway logs it and answers with a generic message instead.
+    """
+
+    def __init__(self, public_message: str):
+        super().__init__(public_message)
+        self.public_message = public_message
+
+
 PERIODS = ("daily", "weekly", "monthly")
 DIMENSIONS = ("usd", "input_tokens", "output_tokens")
 USAGE_FIELDS = {
@@ -180,12 +193,12 @@ def period_for_start(period: str, start: str) -> CalendarWindow:
     try:
         parsed = date.fromisoformat(start)
     except (TypeError, ValueError) as exc:
-        raise ValueError("window must be an ISO date") from exc
+        raise InvalidInputError("window must be an ISO date") from exc
     window = calendar_window(
         period, datetime.combine(parsed, time.min, tzinfo=timezone.utc)
     )
     if window.start.date() != parsed:
-        raise ValueError(f"window is not a {period} period start")
+        raise InvalidInputError(f"window is not a {period} period start")
     return window
 
 
@@ -251,17 +264,17 @@ def normalize_thresholds(
     ``block`` and only as the final entry. Returns ``[{at_bps, action}]``.
     """
     if not isinstance(raw, list) or not raw:
-        raise ValueError(f"{name} must be a non-empty list")
+        raise InvalidInputError(f"{name} must be a non-empty list")
     if len(raw) > 20:
-        raise ValueError(f"{name} may contain at most 20 entries")
+        raise InvalidInputError(f"{name} may contain at most 20 entries")
     result: list[dict[str, Any]] = []
     for index, entry in enumerate(raw):
         label = f"{name}[{index}]"
         if not isinstance(entry, Mapping):
-            raise ValueError(f"{label} must be an object")
+            raise InvalidInputError(f"{label} must be an object")
         unknown = sorted(set(entry) - {"at", "at_bps", "action"})
         if unknown:
-            raise ValueError(f"{label} has unknown keys: {', '.join(unknown)}")
+            raise InvalidInputError(f"{label} has unknown keys: {', '.join(unknown)}")
         # ``json.loads`` accepts the non-standard ``Infinity``/``NaN``
         # literals; ``int()`` on those raises OverflowError/ValueError, so
         # check finiteness before converting.
@@ -273,7 +286,7 @@ def normalize_thresholds(
                 or not math.isfinite(at_bps_raw)
                 or int(at_bps_raw) != at_bps_raw
             ):
-                raise ValueError(f"{label}.at_bps must be an integer")
+                raise InvalidInputError(f"{label}.at_bps must be an integer")
             at_bps = int(at_bps_raw)
         elif "at" in entry:
             at_raw = entry["at"]
@@ -282,24 +295,24 @@ def normalize_thresholds(
                 or not isinstance(at_raw, (int, float))
                 or not math.isfinite(at_raw)
             ):
-                raise ValueError(f"{label}.at must be a finite number")
+                raise InvalidInputError(f"{label}.at must be a finite number")
             at_bps = ratio_to_bps(at_raw)
         else:
-            raise ValueError(f"{label} needs an 'at' utilization ratio")
+            raise InvalidInputError(f"{label} needs an 'at' utilization ratio")
         if not 0 < at_bps <= ratio_to_bps(MAX_THRESHOLD_RATIO):
-            raise ValueError(
+            raise InvalidInputError(
                 f"{label}.at must be greater than 0 and at most "
                 f"{MAX_THRESHOLD_RATIO:g} (1000 %)"
             )
         action = entry.get("action")
         if action not in THRESHOLD_ACTIONS:
-            raise ValueError(
+            raise InvalidInputError(
                 f"{label}.action must be one of {', '.join(THRESHOLD_ACTIONS)}"
             )
         if result and at_bps <= result[-1]["at_bps"]:
-            raise ValueError(f"{name} entries must be strictly increasing in at")
+            raise InvalidInputError(f"{name} entries must be strictly increasing in at")
         if result and result[-1]["action"] == "block":
-            raise ValueError(
+            raise InvalidInputError(
                 f"{name}: a 'block' entry must be the last threshold"
             )
         result.append({"at_bps": at_bps, "action": str(action)})
@@ -403,7 +416,7 @@ def limit_attributes(
     rate = limits.get("rate")
     if rate is not None:
         if not isinstance(rate, Mapping):
-            raise ValueError("rate must be an object or null")
+            raise InvalidInputError("rate must be an object or null")
         for dimension in RATE_DIMENSIONS:
             attributes[dimension] = int(rate.get(dimension, 0))
     elif "rate" in limits:
@@ -668,17 +681,17 @@ def model_ledger_subject(user_id: str, model_id: str) -> str:
 def validate_model_id(model_id: str) -> str:
     """A budget key is a Bedrock model or inference-profile *ID*, never an ARN."""
     if not isinstance(model_id, str) or not model_id.strip():
-        raise ValueError("model_id must be a non-empty string")
+        raise InvalidInputError("model_id must be a non-empty string")
     value = model_id.strip()
     if value.startswith("arn:"):
-        raise ValueError(
+        raise InvalidInputError(
             "model_id must be a model or inference-profile ID as it appears "
             "in the invocation log, not an ARN"
         )
     if MODEL_LEDGER_SEPARATOR in value or "/" in value:
-        raise ValueError("model_id contains a reserved character sequence")
+        raise InvalidInputError("model_id contains a reserved character sequence")
     if len(value) > MODEL_ID_MAX_LENGTH:
-        raise ValueError(f"model_id may contain at most {MODEL_ID_MAX_LENGTH} characters")
+        raise InvalidInputError(f"model_id may contain at most {MODEL_ID_MAX_LENGTH} characters")
     return value
 
 
@@ -720,12 +733,12 @@ def model_budget_attributes(
     both; ``rate`` is not supported per model (rate limits are subject-level).
     """
     if "rate" in limits:
-        raise ValueError("model budgets do not support rate limits")
+        raise InvalidInputError("model budgets do not support rate limits")
     attributes = limit_attributes(
         limits, default_thresholds_list=default_thresholds_list
     )
     if not any(attributes.get(f"{period}_limits_enabled") for period in PERIODS):
-        raise ValueError("a model budget must enable at least one period")
+        raise InvalidInputError("a model budget must enable at least one period")
     return attributes
 
 

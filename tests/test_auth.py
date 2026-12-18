@@ -3,6 +3,7 @@
 import io
 import os
 import time
+from urllib.error import URLError
 
 import jwt as pyjwt
 import pytest
@@ -148,6 +149,31 @@ def test_oidc_discovery_rejects_non_https_issuers(monkeypatch, issuer):
     with pytest.raises(JwtError, match="https"):
         discover_jwks_url(issuer)
     assert calls == []
+
+
+def test_oidc_discovery_failure_keeps_network_detail_out_of_the_reason(monkeypatch):
+    """The 401 reason reaches unauthenticated callers; the resolver error
+    names internal hosts, so it is logged instead."""
+
+    def unreachable(url, timeout):
+        raise URLError("[Errno -2] Name or service not known: idp.corp.internal")
+
+    monkeypatch.setattr(auth_module, "urlopen", unreachable)
+    with pytest.raises(JwtError) as raised:
+        discover_jwks_url("https://idp.example.com")
+    assert raised.value.reason == "could not load the issuer's OIDC discovery document"
+
+
+def test_jwks_fetch_failure_keeps_network_detail_out_of_the_reason():
+    class UnreachableJwks:
+        def get_signing_key_from_jwt(self, token):
+            raise pyjwt.PyJWKClientConnectionError(
+                'Fail to fetch data from the url, err: "idp.corp.internal timed out"'
+            )
+
+    with pytest.raises(JwtError) as raised:
+        JwtVerifier(jwks_client=UnreachableJwks())._signing_key("token")
+    assert raised.value.reason == "could not fetch the issuer's signing keys"
 
 
 def test_oidc_discovery_rejects_non_https_jwks_uri(monkeypatch):
