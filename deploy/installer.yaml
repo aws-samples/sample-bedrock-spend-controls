@@ -4,7 +4,7 @@ Description: >-
   CodeBuild project that clones the repository and runs install.sh with the
   demo configuration (preflight, build, cdk bootstrap, cdk deploy, smoke test),
   then starts one build. Delete this stack once the build has succeeded: the
-  deployed BedrockSpendControls stack is not affected.
+  deployed BedrockSpendControls stack is not affected. (uksb-gbmrvh4aga)(tag:installer)
 
 Metadata:
   AWS::CloudFormation::Interface:

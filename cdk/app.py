@@ -12,6 +12,6 @@ SpendControlsStack(
         account=os.environ.get("CDK_DEFAULT_ACCOUNT"),
         region=os.environ.get("CDK_DEFAULT_REGION", "us-east-1"),
     ),
-    description="Runtime-only spend controls for Amazon Bedrock",
+    description="Runtime-only spend controls for Amazon Bedrock (uksb-gbmrvh4aga)(tag:stack)",
 )
 app.synth()
