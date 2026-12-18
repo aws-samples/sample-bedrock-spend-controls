@@ -224,6 +224,7 @@ def test_template_is_small_valid_yaml_with_the_expected_sections(text: str, temp
     assert len(text.encode("utf-8")) < 50 * 1024
     assert template["AWSTemplateFormatVersion"] == "2010-09-09"
     assert "install.sh" in template["Description"]
+    assert template["Description"].endswith("(uksb-gbmrvh4aga)(tag:installer)")
     assert set(template) >= {"Parameters", "Conditions", "Mappings", "Resources", "Outputs", "Metadata"}
     assert set(template["Resources"]) == {
         "InstallerLogGroup",
